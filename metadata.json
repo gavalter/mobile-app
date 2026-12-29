@@ -1,0 +1,6 @@
+{
+  "name": "Gavalter AI",
+  "description": "Admin dashboard and B2B CRM for GAVALTER Industrial Supplies in Uganda, built for coding, sealing, filling, and packaging equipment.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

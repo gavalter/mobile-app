@@ -1,0 +1,85 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-obsidian-canvas: #0A0D12;
+  --color-rail-black: #07090E;
+  --color-navy-surface: #111620;
+  --color-navy-elevated: #161D2B;
+  --color-navy-border: #1E283A;
+  --color-electric-blue: #2E8BFF;
+  --color-electric-blue-hover: #4C9DFF;
+  --color-cream-primary: #F3EDE0;
+  --color-cream-muted: #9AA5B8;
+  --color-bronze-accent: #B88B58;
+  --color-bronze-soft: #C9A071;
+}
+
+@layer base {
+  html, body {
+    font-family: var(--font-sans);
+    background-color: #0A0D12;
+    color: #F3EDE0;
+    min-height: 100%;
+    overflow-x: clip;
+    color-scheme: dark;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  button, a, input, select, textarea {
+    outline-color: #2E8BFF;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+.bento-card {
+  background-color: #111620;
+  border: 1px solid #1E283A;
+  border-radius: 1.25rem;
+  box-shadow: 0 12px 32px -18px rgba(0, 0, 0, 0.72);
+}
+
+.bento-card-elevated {
+  background-color: #161D2B;
+  border: 1px solid #233046;
+  border-radius: 1.25rem;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* Subtle dark scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #0A0D12;
+}
+::-webkit-scrollbar-thumb {
+  background: #222C40;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #2E3C56;
+}

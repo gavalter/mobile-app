@@ -1,0 +1,8 @@
+{
+  "appId": "ug.gavalter.app",
+  "appName": "Gavalter AI",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": true
+  }
+}

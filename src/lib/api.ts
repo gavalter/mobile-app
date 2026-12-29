@@ -59,6 +59,7 @@ export interface SecurityPolicy {
 }
 
 let inMemoryToken: string | null = null;
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') ?? '';
 
 export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
@@ -77,7 +78,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.Authorization = `Bearer ${inMemoryToken}`;
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(`${API_BASE_URL}${path}`, {
     ...options,
     headers,
   });

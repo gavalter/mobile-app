@@ -1,4 +1,4 @@
-import type { LeadStage } from '../types';
+import type { LeadStage, Order } from '../types';
 
 export const STAGE_META: Record<
   LeadStage,
@@ -17,6 +17,16 @@ export const LEAD_STAGES: LeadStage[] = ['new', 'contacted', 'qualified', 'quote
 export function formatUgx(amount: number): string {
   const safe = Number.isFinite(amount) ? Math.round(amount) : 0;
   return `UGX ${safe.toLocaleString('en-UG')}`;
+}
+
+export function getOrderTotalUgx(
+  order: Pick<Order, 'quantity' | 'unitPriceUgx' | 'deliveryFeeUgx' | 'totalAmount'>
+): number {
+  const computed = (order.quantity || 0) * (order.unitPriceUgx || 0) + (order.deliveryFeeUgx || 0);
+  if (computed > 0) return computed;
+  return order.totalAmount !== undefined && Number.isFinite(order.totalAmount)
+    ? Math.max(0, order.totalAmount)
+    : 0;
 }
 
 export function formatShortDate(iso: string | null | undefined): string {

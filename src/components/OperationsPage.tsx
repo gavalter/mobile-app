@@ -15,7 +15,7 @@ import {
   Lock,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { formatRelativeTime, formatUgx } from '../lib/format';
+import { formatRelativeTime, formatUgx, getOrderTotalUgx } from '../lib/format';
 import type {
   AuthUser,
   Customer,
@@ -884,7 +884,7 @@ export function OperationsPage({ user, leads, onRefreshWorkspace }: OperationsPa
                       <div key={o.id} className="border-t border-[#1E283A] pt-2">
                         <div className="flex justify-between font-semibold">
                           <span>{o.orderNumber} · {o.productName}</span>
-                          <span className="font-mono tabular-nums">{formatUgx(o.quantity * o.unitPriceUgx + o.deliveryFeeUgx)}</span>
+                          <span className="font-mono tabular-nums">{formatUgx(getOrderTotalUgx(o))}</span>
                         </div>
                         <div className="text-[#9AA5B8]">Status: {o.status} · Paid: {formatUgx(o.amountPaidUgx)} · Delivery: {o.deliveryStatus}</div>
                       </div>

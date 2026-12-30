@@ -11,7 +11,8 @@ import {
   Terminal,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { formatShortDate, formatUgx } from '../lib/format';
+import { formatShortDate, formatUgx, getOrderTotalUgx } from '../lib/format';
+import { cacheRecords, getCachedRecords } from '../lib/offlineStore';
 import type {
   AuthUser,
   DeliveryStatus,
@@ -27,6 +28,8 @@ interface OrdersPageProps {
   leads: Lead[];
   onRefreshOverview: () => Promise<void>;
   onApprovalQueued: () => void;
+  preselectedLeadId?: string | null;
+  onClearPreselectedLead?: () => void;
 }
 
 const INPUT =
@@ -48,7 +51,14 @@ const DELIVERY_STATUS_LABEL: Record<DeliveryStatus, string> = {
   delivered: 'Delivered',
 };
 
-export function OrdersPage({ user, leads, onRefreshOverview, onApprovalQueued }: OrdersPageProps) {
+export function OrdersPage({
+  user,
+  leads,
+  onRefreshOverview,
+  onApprovalQueued,
+  preselectedLeadId,
+  onClearPreselectedLead,
+}: OrdersPageProps) {
   const [orders, setOrders] = useState<Order[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
@@ -79,20 +89,55 @@ export function OrdersPage({ user, leads, onRefreshOverview, onApprovalQueued }:
 
   const isAdmin = user.role === 'admin';
 
+  const [offlineSavedAt, setOfflineSavedAt] = useState<string | null>(null);
+
   const load = async () => {
     setLoading(true);
     setError(null);
+    setOfflineSavedAt(null);
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      const [ordCache, prodCache] = await Promise.all([
+        getCachedRecords<Order[]>('orders'),
+        getCachedRecords<Product[]>('products'),
+      ]);
+      const cachedOrders = ordCache?.data ?? [];
+      const cachedProducts = prodCache?.data ?? [];
+      setOrders(cachedOrders);
+      setProducts(cachedProducts);
+      setOfflineSavedAt(ordCache?.savedAt || prodCache?.savedAt || 'local cache');
+      if (!productId && cachedProducts[0]) {
+        setProductId(cachedProducts[0].id);
+        setUnitPrice(String(cachedProducts[0].unitPriceUgx));
+        setDeliveryFee(String(cachedProducts[0].deliveryCostUgx));
+      }
+      setLoading(false);
+      return;
+    }
     try {
       const [ordRes, prodRes] = await Promise.all([api.getOrders(), api.getProducts()]);
       setOrders(ordRes.orders);
       setProducts(prodRes.products);
+      await Promise.all([
+        cacheRecords('orders', ordRes.orders),
+        cacheRecords('products', prodRes.products),
+      ]);
       if (!productId && prodRes.products[0]) {
         setProductId(prodRes.products[0].id);
         setUnitPrice(String(prodRes.products[0].unitPriceUgx));
         setDeliveryFee(String(prodRes.products[0].deliveryCostUgx));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load orders.');
+      const [ordCache, prodCache] = await Promise.all([
+        getCachedRecords<Order[]>('orders'),
+        getCachedRecords<Product[]>('products'),
+      ]);
+      if (ordCache?.data) {
+        setOrders(ordCache.data);
+        if (prodCache?.data) setProducts(prodCache.data);
+        setOfflineSavedAt(ordCache.savedAt);
+      } else {
+        setError(err instanceof Error ? err.message : 'Unable to load orders.');
+      }
     } finally {
       setLoading(false);
     }
@@ -101,6 +146,20 @@ export function OrdersPage({ user, leads, onRefreshOverview, onApprovalQueued }:
   useEffect(() => {
     void load();
   }, []);
+
+  useEffect(() => {
+    if (!preselectedLeadId) return;
+    const match = leads.find((x) => x.id === preselectedLeadId);
+    if (match) {
+      setLeadId(match.id);
+      setCustomerName(match.companyName);
+      setCustomerPhone(match.phone);
+      setDeliveryAddress(match.location);
+      setPreparedQuote(null);
+      setCreateOpen(true);
+    }
+    onClearPreselectedLead?.();
+  }, [preselectedLeadId, leads, onClearPreselectedLead]);
 
   const handleSelectLead = (id: string) => {
     setLeadId(id);
@@ -203,9 +262,9 @@ export function OrdersPage({ user, leads, onRefreshOverview, onApprovalQueued }:
 
   const openManage = (o: Order) => {
     setManaging(o);
-    setPayAmount(String(o.amountPaidUgx || o.quantity * o.unitPriceUgx + o.deliveryFeeUgx));
-    setPayMethod(o.paymentMethod || 'MTN Mobile Money');
-    setPayRef(o.paymentReference || '');
+    setPayAmount(String(o.amountPaidUgx || getOrderTotalUgx(o)));
+    setPayMethod(o.paymentMethod || (o.selarReference || o.selarTransactionId ? 'Selar' : 'MTN Mobile Money'));
+    setPayRef(o.paymentReference || o.selarReference || o.selarTransactionId || '');
     setDeliveryStatus(o.deliveryStatus);
     setOrderStatus(o.status);
   };
@@ -252,13 +311,11 @@ export function OrdersPage({ user, leads, onRefreshOverview, onApprovalQueued }:
     }
   };
 
-  const confirmedOrders = orders.filter((o) =>
-    ['paid', 'dispatched', 'delivered'].includes(o.status)
-  );
-  const revenueUgx = confirmedOrders.reduce(
-    (sum, o) => sum + o.quantity * o.unitPriceUgx + (o.deliveryFeeUgx || 0),
-    0
-  );
+  const isConfirmedOrder = (o: Order) =>
+    ['paid', 'dispatched', 'delivered'].includes(o.status) ||
+    /paid|completed|success/i.test(o.paymentStatus || '');
+  const confirmedOrders = orders.filter(isConfirmedOrder);
+  const revenueUgx = confirmedOrders.reduce((sum, o) => sum + getOrderTotalUgx(o), 0);
   const collectedUgx = orders
     .filter((o) => o.status !== 'cancelled')
     .reduce((sum, o) => sum + (o.amountPaidUgx || 0), 0);
@@ -307,6 +364,15 @@ export function OrdersPage({ user, leads, onRefreshOverview, onApprovalQueued }:
         </div>
       </div>
 
+      {offlineSavedAt && (
+        <div className="flex items-center gap-2 rounded-xl border border-[#2E8BFF]/40 bg-[#0F1B2B] px-4 py-3 text-xs text-[#BFDBFE]">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-[#2E8BFF]" />
+          <span>
+            Offline mode — showing cached orders and products
+            {offlineSavedAt !== 'local cache' ? ` (saved ${formatShortDate(offlineSavedAt)})` : ''}.
+          </span>
+        </div>
+      )}
       {notice && (
         <div className="flex items-center gap-2 rounded-xl border border-[#2E8BFF]/40 bg-[#0F1B2B] px-4 py-3 text-xs text-[#BFDBFE]">
           <CheckCircle2 className="h-4 w-4 shrink-0 text-[#2E8BFF]" />
@@ -345,18 +411,29 @@ export function OrdersPage({ user, leads, onRefreshOverview, onApprovalQueued }:
             </thead>
             <tbody className="divide-y divide-[#1E283A]">
               {orders.map((o) => {
-                const total = o.quantity * o.unitPriceUgx + (o.deliveryFeeUgx || 0);
+                const total = getOrderTotalUgx(o);
+                const websiteRef = o.selarReference || o.selarTransactionId || o.orderReference;
                 return (
                   <tr key={o.id} className="hover:bg-[#161D2B]/60">
                     <td className="px-6 py-4">
                       <div className="font-mono font-semibold text-[#F3EDE0]">{o.orderNumber}</div>
                       <div className="text-[11px] text-[#6D7A90]">{formatShortDate(o.createdAt)}</div>
+                      {websiteRef && (
+                        <div className="mt-0.5 font-mono text-[10px] text-[#2E8BFF]">
+                          Ref: {websiteRef}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-4">
                       <div className="font-semibold text-[#F3EDE0]">{o.customerName}</div>
                       <div className="text-[11px] text-[#9AA5B8]">
                         {o.quantity}× {o.productName}
                       </div>
+                      {o.paymentStatus && (
+                        <div className="mt-0.5 text-[10px] text-[#B88B58]">
+                          Payment status: {o.paymentStatus}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-4">
                       <span
@@ -612,6 +689,41 @@ export function OrdersPage({ user, leads, onRefreshOverview, onApprovalQueued }:
               </button>
             </div>
 
+            {(managing.orderReference ||
+              managing.selarReference ||
+              managing.selarTransactionId ||
+              managing.paymentStatus ||
+              managing.shippingAddress) && (
+              <div className="mt-4 rounded-xl border border-[#1E283A] bg-[#0A0D12] px-3.5 py-2.5 text-[11px] space-y-1 text-[#C7D0DE]">
+                {managing.orderReference && (
+                  <div>
+                    <span className="text-[#9AA5B8]">Order ref: </span>
+                    <span className="font-mono text-[#F3EDE0]">{managing.orderReference}</span>
+                  </div>
+                )}
+                {(managing.selarReference || managing.selarTransactionId) && (
+                  <div>
+                    <span className="text-[#9AA5B8]">Selar ref: </span>
+                    <span className="font-mono text-[#2E8BFF]">
+                      {managing.selarReference || managing.selarTransactionId}
+                    </span>
+                  </div>
+                )}
+                {managing.paymentStatus && (
+                  <div>
+                    <span className="text-[#9AA5B8]">Gateway status: </span>
+                    <span className="text-[#B88B58]">{managing.paymentStatus}</span>
+                  </div>
+                )}
+                {managing.shippingAddress && (
+                  <div>
+                    <span className="text-[#9AA5B8]">Shipping: </span>
+                    <span>{managing.shippingAddress}</span>
+                  </div>
+                )}
+              </div>
+            )}
+
             <form onSubmit={(e) => void handleUpdateOrder(e, !isAdmin)} className="mt-5 space-y-4">
               {isAdmin && (
                 <div className="grid grid-cols-2 gap-3">
@@ -656,8 +768,13 @@ export function OrdersPage({ user, leads, onRefreshOverview, onApprovalQueued }:
                   <select value={payMethod} onChange={(e) => setPayMethod(e.target.value)} className={INPUT}>
                     <option>MTN Mobile Money</option>
                     <option>Airtel Money</option>
+                    <option>Selar</option>
                     <option>Bank Transfer</option>
                     <option>Cash on Delivery</option>
+                    {payMethod &&
+                      !['MTN Mobile Money', 'Airtel Money', 'Selar', 'Bank Transfer', 'Cash on Delivery'].includes(
+                        payMethod
+                      ) && <option value={payMethod}>{payMethod}</option>}
                   </select>
                 </div>
                 <div>

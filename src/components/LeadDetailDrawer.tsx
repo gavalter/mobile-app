@@ -11,6 +11,8 @@ import {
   CalendarClock,
   MessageSquare,
   ShieldCheck,
+  UserCheck,
+  FileText,
 } from 'lucide-react';
 import type { AuthUser, Lead, LeadStage, LogType } from '../types';
 import {
@@ -29,6 +31,7 @@ interface LeadDetailDrawerProps {
   onEdit: (lead: Lead) => void;
   onChanged: () => Promise<void>;
   onApprovalQueued?: () => void;
+  onCreateQuoteForLead?: (leadId: string) => void;
 }
 
 const LOG_TYPE_LABELS: Record<LogType, string> = {
@@ -46,15 +49,37 @@ export function LeadDetailDrawer({
   onEdit,
   onChanged,
   onApprovalQueued,
+  onCreateQuoteForLead,
 }: LeadDetailDrawerProps) {
   const isAdmin = !user || user.role === 'admin';
   const [logType, setLogType] = useState<LogType>('call');
   const [summary, setSummary] = useState('');
   const [dueDate, setDueDate] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [converting, setConverting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const handleConvertToCustomer = async () => {
+    if (!lead) return;
+    setConverting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.convertLeadToCustomer(lead.id);
+      setNotice(
+        res.alreadyConverted
+          ? `${lead.companyName} is already linked as a customer account.`
+          : `Converted ${lead.companyName} to a customer account.`
+      );
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not convert lead to customer.');
+    } finally {
+      setConverting(false);
+    }
+  };
 
   const handleStageChange = async (stage: LeadStage) => {
     if (!lead || stage === lead.stage) return;
@@ -255,6 +280,28 @@ export function LeadDetailDrawer({
                 <span className="font-mono font-semibold text-[#2E8BFF] tabular-nums">
                   {formatUgx(lead.estimatedValueUgx)}
                 </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={converting}
+                  onClick={() => void handleConvertToCustomer()}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#233046] bg-[#161D2B] px-3.5 text-xs font-semibold text-[#F3EDE0] hover:border-[#2E8BFF]/60 disabled:opacity-50"
+                >
+                  <UserCheck className="h-3.5 w-3.5 text-[#2E8BFF]" />
+                  <span>{converting ? 'Converting...' : 'Convert to customer'}</span>
+                </button>
+                {onCreateQuoteForLead && (
+                  <button
+                    type="button"
+                    onClick={() => onCreateQuoteForLead(lead.id)}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[#2E8BFF] px-3.5 text-xs font-bold text-[#07101E] hover:bg-[#4C9DFF]"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    <span>New quotation</span>
+                  </button>
+                )}
               </div>
 
               {lead.notes && (

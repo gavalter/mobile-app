@@ -50,6 +50,7 @@ export default function App() {
   const [editingLead, setEditingLead] = useState<Lead | null>(null);
   const [csvModalOpen, setCsvModalOpen] = useState(false);
   const [selectedLeadId, setSelectedLeadId] = useState<string | null>(null);
+  const [quoteLeadId, setQuoteLeadId] = useState<string | null>(null);
   const [assistantOpen, setAssistantOpen] = useState(false);
 
   const refreshQueueCount = useCallback(async () => {
@@ -327,6 +328,8 @@ export default function App() {
           leads={leads}
           onRefreshOverview={refreshWorkspace}
           onApprovalQueued={() => void refreshApprovalsCount()}
+          preselectedLeadId={quoteLeadId}
+          onClearPreselectedLead={() => setQuoteLeadId(null)}
         />
       ) : activePage === 'operations' ? (
         <OperationsPage
@@ -374,6 +377,11 @@ export default function App() {
         onEdit={(lead) => openEditLead(lead)}
         onChanged={refreshWorkspace}
         onApprovalQueued={() => void refreshApprovalsCount()}
+        onCreateQuoteForLead={(id) => {
+          setSelectedLeadId(null);
+          setQuoteLeadId(id);
+          setActivePage('orders');
+        }}
       />
 
       <AiAssistantDrawer

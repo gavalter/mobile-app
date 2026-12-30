@@ -141,14 +141,19 @@ function createInitialState(): StoreState {
 let cachedState: StoreState | null = null;
 
 export function recomputeOrderTotals(state: StoreState): void {
-  const confirmed = state.orders.filter((o) =>
-    o.status === 'paid' || o.status === 'dispatched' || o.status === 'delivered'
+  const confirmed = state.orders.filter(
+    (o) =>
+      o.status === 'paid' ||
+      o.status === 'dispatched' ||
+      o.status === 'delivered' ||
+      /paid|completed|success/i.test(o.paymentStatus || '')
   );
   state.ordersCount = confirmed.length;
-  state.totalSalesUgx = confirmed.reduce(
-    (sum, o) => sum + o.quantity * o.unitPriceUgx + (o.deliveryFeeUgx || 0),
-    0
-  );
+  state.totalSalesUgx = confirmed.reduce((sum, o) => {
+    const computed = o.quantity * o.unitPriceUgx + (o.deliveryFeeUgx || 0);
+    if (computed > 0) return sum + computed;
+    return sum + (o.totalAmount !== undefined && Number.isFinite(o.totalAmount) ? Math.max(0, o.totalAmount) : 0);
+  }, 0);
 }
 
 export function loadStore(): StoreState {

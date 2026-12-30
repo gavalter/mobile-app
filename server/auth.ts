@@ -5,75 +5,64 @@ import type { StoredUser } from './store.ts';
 import { isSupabaseConfigured, sbVerifyToken } from './supabase.ts';
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32);
-const EPHEMERAL_MFA_KEY = crypto.randomBytes(32);
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days default
-const MFA_PENDING_TTL_MS = 1000 * 60 * 5; // 5 minutes
 const LOGIN_MAX_FAILURES = 5;
 const LOGIN_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
+export const SESSION_COOKIE_NAME = 'gavalter_session';
 
 export function isSessionSecretConfigured(): boolean {
   const s = process.env.SESSION_SECRET?.trim() || '';
   return s.length >= 16;
 }
 
-export function isMfaEncryptionConfigured(): boolean {
-  const s = process.env.MFA_ENCRYPTION_KEY?.trim() || '';
-  return s.length >= 16;
-}
-
-function getMfaEncryptionKey(): Buffer {
-  const envKey = process.env.MFA_ENCRYPTION_KEY?.trim();
-  if (envKey && envKey.length >= 16) {
-    return crypto.createHash('sha256').update(envKey).digest();
-  }
-  const fallbackSession = process.env.SESSION_SECRET?.trim();
-  if (fallbackSession && fallbackSession.length >= 16) {
-    return crypto.createHash('sha256').update(`mfa:${fallbackSession}`).digest();
-  }
-  return EPHEMERAL_MFA_KEY;
-}
-
-/**
- * Encrypts a TOTP secret using AES-256-GCM before storing at rest.
- */
-export function encryptMfaSecret(plaintext: string): string {
-  if (!plaintext) return '';
-  if (plaintext.startsWith('enc:v1:')) return plaintext;
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', getMfaEncryptionKey(), iv);
-  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return `enc:v1:${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
-}
-
-/**
- * Decrypts an AES-256-GCM encrypted TOTP secret; also accepts legacy plaintext secrets safely.
- */
-export function decryptMfaSecret(stored: string | undefined): string {
-  if (!stored) return '';
-  if (!stored.startsWith('enc:v1:')) return stored;
-  try {
-    const rest = stored.slice('enc:v1:'.length);
-    const [ivB64, tagB64, dataB64] = rest.split('.');
-    if (!ivB64 || !tagB64 || !dataB64) return '';
-    const decipher = crypto.createDecipheriv(
-      'aes-256-gcm',
-      getMfaEncryptionKey(),
-      Buffer.from(ivB64, 'base64url')
-    );
-    decipher.setAuthTag(Buffer.from(tagB64, 'base64url'));
-    const decrypted = Buffer.concat([
-      decipher.update(Buffer.from(dataB64, 'base64url')),
-      decipher.final(),
-    ]);
-    return decrypted.toString('utf8');
-  } catch {
-    return '';
-  }
-}
-
 // Per-email/IP failed login lockout tracker
 const failedLogins = new Map<string, { failures: number; lockedUntil: number }>();
+
+// Bounded revoked token SHA-256 hash store (blocks Bearer token replay after logout)
+const revokedTokenHashes = new Map<string, number>();
+
+function tokenHash(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function pruneRevokedTokens(): void {
+  const now = Date.now();
+  for (const [hash, exp] of revokedTokenHashes.entries()) {
+    if (exp <= now) revokedTokenHashes.delete(hash);
+  }
+  if (revokedTokenHashes.size > 5000) {
+    const oldest = revokedTokenHashes.keys().next().value;
+    if (oldest) revokedTokenHashes.delete(oldest);
+  }
+}
+
+export function revokeToken(token: string | undefined): void {
+  if (!token) return;
+  pruneRevokedTokens();
+  let exp = Date.now() + TOKEN_TTL_MS;
+  try {
+    const parts = token.split('.');
+    if (parts.length === 2 && parts[0]) {
+      const payload = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as { exp?: number };
+      if (typeof payload.exp === 'number' && payload.exp > Date.now()) {
+        exp = payload.exp;
+      }
+    }
+  } catch {
+    // Keep default TTL for opaque Supabase JWTs
+  }
+  revokedTokenHashes.set(tokenHash(token), exp);
+}
+
+export function isTokenRevoked(token: string): boolean {
+  const exp = revokedTokenHashes.get(tokenHash(token));
+  if (!exp) return false;
+  if (exp <= Date.now()) {
+    revokedTokenHashes.delete(tokenHash(token));
+    return false;
+  }
+  return true;
+}
 
 export function checkLoginLockout(key: string): { locked: boolean; retryAfterSec?: number } {
   const entry = failedLogins.get(key);
@@ -109,16 +98,21 @@ export function clearFailedLogins(key: string): void {
   failedLogins.delete(key);
 }
 
-export function isAdminRole(role?: UserRole): boolean {
-  return role === 'admin' || role === 'super_admin';
+export function clearFailedLoginsForEmail(email: string): void {
+  const normalized = email.trim().toLowerCase();
+  for (const key of failedLogins.keys()) {
+    if (key.endsWith(`:${normalized}`)) {
+      failedLogins.delete(key);
+    }
+  }
 }
 
-export function isSuperAdminRole(role?: UserRole): boolean {
-  return role === 'super_admin';
+export function isAdminRole(role?: UserRole): boolean {
+  return role === 'admin';
 }
 
 const ROLE_PERMISSIONS: Record<UserRole, ReadonlySet<PermissionKey>> = {
-  super_admin: new Set<PermissionKey>([
+  admin: new Set<PermissionKey>([
     'leads:write',
     'leads:delete',
     'orders:quote',
@@ -131,114 +125,12 @@ const ROLE_PERMISSIONS: Record<UserRole, ReadonlySet<PermissionKey>> = {
     'integrations:manage',
     'audit:read',
   ]),
-  admin: new Set<PermissionKey>([
-    'leads:write',
-    'leads:delete',
-    'orders:quote',
-    'orders:confirm_payment',
-    'products:write',
-    'finance:manage',
-    'approvals:decide',
-    'team:manage',
-    'integrations:manage',
-    'audit:read',
-  ]),
   sales: new Set<PermissionKey>(['leads:write', 'orders:quote']),
 };
 
 export function hasPermission(role: UserRole | undefined, key: PermissionKey): boolean {
   if (!role) return false;
   return ROLE_PERMISSIONS[role]?.has(key) ?? false;
-}
-
-// --- RFC 6238 TOTP (Authenticator App 2FA) ---
-const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-
-export function base32Encode(buf: Buffer): string {
-  let bits = 0;
-  let value = 0;
-  let output = '';
-  for (let i = 0; i < buf.length; i++) {
-    value = (value << 8) | buf[i]!;
-    bits += 8;
-    while (bits >= 5) {
-      output += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
-      bits -= 5;
-    }
-  }
-  if (bits > 0) {
-    output += BASE32_ALPHABET[(value << (5 - bits)) & 31];
-  }
-  return output;
-}
-
-export function base32Decode(input: string): Buffer {
-  const cleaned = input.toUpperCase().replace(/[^A-Z2-7]/g, '');
-  let bits = 0;
-  let value = 0;
-  const out: number[] = [];
-  for (let i = 0; i < cleaned.length; i++) {
-    const idx = BASE32_ALPHABET.indexOf(cleaned[i]!);
-    if (idx === -1) continue;
-    value = (value << 5) | idx;
-    bits += 5;
-    if (bits >= 8) {
-      out.push((value >>> (bits - 8)) & 255);
-      bits -= 8;
-    }
-  }
-  return Buffer.from(out);
-}
-
-export function generateTotpSecret(): string {
-  return base32Encode(crypto.randomBytes(20));
-}
-
-export function buildOtpAuthUri(secret: string, email: string, issuer = 'Gavalter AI'): string {
-  const label = encodeURIComponent(`${issuer}:${email}`);
-  return `otpauth://totp/${label}?secret=${encodeURIComponent(secret)}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
-}
-
-export function computeTotpCode(secret: string, timeStepOffset = 0, timestampMs = Date.now()): string {
-  const key = base32Decode(secret);
-  const counter = Math.floor(timestampMs / 1000 / 30) + timeStepOffset;
-  const counterBuf = Buffer.alloc(8);
-  counterBuf.writeUInt32BE(Math.floor(counter / 0x100000000), 0);
-  counterBuf.writeUInt32BE(counter >>> 0, 4);
-  const hmac = crypto.createHmac('sha1', key).update(counterBuf).digest();
-  const offset = hmac[hmac.length - 1]! & 0x0f;
-  const code =
-    (((hmac[offset]! & 0x7f) << 24) |
-      ((hmac[offset + 1]! & 0xff) << 16) |
-      ((hmac[offset + 2]! & 0xff) << 8) |
-      (hmac[offset + 3]! & 0xff)) %
-    1_000_000;
-  return String(code).padStart(6, '0');
-}
-
-export function verifyTotpToken(secret: string, token: string, window = 1): boolean {
-  const cleaned = token.replace(/\s+/g, '');
-  if (!/^\d{6}$/.test(cleaned) || !secret) return false;
-  for (let offset = -window; offset <= window; offset++) {
-    const candidate = computeTotpCode(secret, offset);
-    if (timingSafeEqualString(candidate, cleaned)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function generateRecoveryCodes(count = 8): string[] {
-  const codes: string[] = [];
-  for (let i = 0; i < count; i++) {
-    const raw = crypto.randomBytes(4).toString('hex').toUpperCase();
-    codes.push(`${raw.slice(0, 4)}-${raw.slice(4, 8)}`);
-  }
-  return codes;
-}
-
-export function hashRecoveryCode(code: string): string {
-  return crypto.createHash('sha256').update(code.trim().toUpperCase()).digest('hex');
 }
 
 function getSigningKey(): Buffer {
@@ -275,7 +167,6 @@ interface TokenPayload {
   name: string;
   role: UserRole;
   exp: number;
-  kind?: 'session' | 'mfa_pending';
 }
 
 export function signToken(user: AuthUser, ttlMinutes?: number): string {
@@ -289,7 +180,6 @@ export function signToken(user: AuthUser, ttlMinutes?: number): string {
     name: user.name,
     role: user.role,
     exp: Date.now() + ttlMs,
-    kind: 'session',
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const signature = crypto
@@ -299,24 +189,7 @@ export function signToken(user: AuthUser, ttlMinutes?: number): string {
   return `${encodedPayload}.${signature}`;
 }
 
-export function signMfaPendingToken(user: AuthUser): string {
-  const payload: TokenPayload = {
-    sub: user.id,
-    email: user.email,
-    name: user.name,
-    role: user.role,
-    exp: Date.now() + MFA_PENDING_TTL_MS,
-    kind: 'mfa_pending',
-  };
-  const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const signature = crypto
-    .createHmac('sha256', getSigningKey())
-    .update(encodedPayload)
-    .digest('base64url');
-  return `${encodedPayload}.${signature}`;
-}
-
-function decodeSignedToken(token: string, expectedKind: 'session' | 'mfa_pending'): AuthUser | null {
+export function verifyToken(token: string): AuthUser | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [encodedPayload, providedSig] = parts;
@@ -338,9 +211,7 @@ function decodeSignedToken(token: string, expectedKind: 'session' | 'mfa_pending
     if (!payload || typeof payload.exp !== 'number' || payload.exp < Date.now()) {
       return null;
     }
-    const kind = payload.kind || 'session';
-    if (kind !== expectedKind) return null;
-    const validRole = payload.role === 'super_admin' || payload.role === 'admin' || payload.role === 'sales';
+    const validRole = payload.role === 'admin' || payload.role === 'sales';
     if (!payload.sub || !payload.email || !payload.name || !validRole) {
       return null;
     }
@@ -356,23 +227,57 @@ function decodeSignedToken(token: string, expectedKind: 'session' | 'mfa_pending
   }
 }
 
-export function verifyToken(token: string): AuthUser | null {
-  return decodeSignedToken(token, 'session');
-}
-
-export function verifyMfaPendingToken(token: string): AuthUser | null {
-  return decodeSignedToken(token, 'mfa_pending');
-}
-
 export function toPublicUser(user: StoredUser): AuthUser {
   return {
     id: user.id,
     name: user.name,
     email: user.email,
     role: user.role,
-    mfaEnabled: Boolean(user.mfaEnabled),
     createdAt: user.createdAt,
   };
+}
+
+export function parseCookieHeader(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return null;
+}
+
+export function setSessionCookie(res: Response, token: string, ttlMinutes?: number): void {
+  const maxAgeSec =
+    typeof ttlMinutes === 'number' && Number.isFinite(ttlMinutes) && ttlMinutes >= 15
+      ? Math.min(Math.round(ttlMinutes), 60 * 24 * 30) * 60
+      : Math.round(TOKEN_TTL_MS / 1000);
+  const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`;
+  res.append('Set-Cookie', cookie);
+}
+
+export function clearSessionCookie(res: Response): void {
+  const cookie = `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`;
+  res.append('Set-Cookie', cookie);
+}
+
+function passesCookieCsrfCheck(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  if (req.headers['x-requested-with']) return true;
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0]!.trim().toLowerCase();
+    return Boolean(expectedHost && originHost === expectedHost);
+  } catch {
+    return false;
+  }
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -382,11 +287,33 @@ export interface AuthenticatedRequest extends Request {
 
 export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
   const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
+  let token = '';
+  let usedCookie = false;
+
+  if (header && header.startsWith('Bearer ')) {
+    token = header.slice('Bearer '.length).trim();
+  } else {
+    const cookieTok = parseCookieHeader(req.headers.cookie, SESSION_COOKIE_NAME);
+    if (cookieTok) {
+      token = cookieTok;
+      usedCookie = true;
+    }
+  }
+
+  if (!token) {
     res.status(401).json({ error: 'Authentication required' });
     return;
   }
-  const token = header.slice('Bearer '.length).trim();
+
+  if (usedCookie && !passesCookieCsrfCheck(req)) {
+    res.status(403).json({ error: 'Cross-site request blocked.' });
+    return;
+  }
+
+  if (isTokenRevoked(token)) {
+    res.status(401).json({ error: 'Session has been signed out. Please sign in again.' });
+    return;
+  }
 
   if (isSupabaseConfigured()) {
     try {
@@ -422,18 +349,6 @@ export function requireAdmin(req: AuthenticatedRequest, res: Response, next: Nex
   }
   if (!isAdminRole(req.user.role)) {
     res.status(403).json({ error: 'Admin permission is required for this action.' });
-    return;
-  }
-  next();
-}
-
-export function requireSuperAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  if (!req.user) {
-    res.status(401).json({ error: 'Authentication required' });
-    return;
-  }
-  if (!isSuperAdminRole(req.user.role)) {
-    res.status(403).json({ error: 'Super Admin permission is required for this action.' });
     return;
   }
   next();

@@ -6,14 +6,13 @@ import {
   RefreshCw,
   CheckCircle2,
   AlertTriangle,
-  Copy,
-  Check,
   Trash2,
   ExternalLink,
   Wifi,
   WifiOff,
   Lock,
   Download,
+  KeyRound,
 } from 'lucide-react';
 import { api, type SecurityPolicy } from '../lib/api';
 import { getApiBaseUrl, setApiBaseUrl } from '../lib/apiConfig';
@@ -34,7 +33,7 @@ import {
 import { formatRelativeTime } from '../lib/format';
 import { PWAInstallButton } from './PWAInstallButton';
 import { useOnlineStatus } from '../hooks/usePWAInstall';
-import type { AuthUser, GoogleSheetsConfig, GoogleSheetsTabName, MfaStatus } from '../types';
+import type { AuthUser, GoogleSheetsConfig, GoogleSheetsTabName } from '../types';
 
 type IntTab = 'sheets' | 'security' | 'offline';
 
@@ -48,13 +47,13 @@ function extractSpreadsheetId(input: string): string {
 }
 
 const PERMISSION_MATRIX = [
-  { capability: 'View leads, CRM & customers', superAdmin: true, admin: true, staff: true },
-  { capability: 'Queue AI messages & draft quotes', superAdmin: true, admin: true, staff: true },
-  { capability: 'Edit product prices & supplier records', superAdmin: true, admin: true, staff: false },
-  { capability: 'Approve payments, quotes & external sends', superAdmin: true, admin: true, staff: false },
-  { capability: 'View expenses, P&L & audit logs', superAdmin: true, admin: true, staff: false },
-  { capability: 'Configure Google Sheets auto-sync', superAdmin: true, admin: true, staff: false },
-  { capability: 'Manage Super Admin accounts & MFA policy', superAdmin: true, admin: false, staff: false },
+  { capability: 'View leads, CRM & customers', admin: true, sales: true },
+  { capability: 'Queue AI messages & draft quotes', admin: true, sales: true },
+  { capability: 'Edit product prices & supplier records', admin: true, sales: false },
+  { capability: 'Approve payments, quotes & external sends', admin: true, sales: false },
+  { capability: 'View expenses, P&L & audit logs', admin: true, sales: false },
+  { capability: 'Configure Google Sheets auto-sync', admin: true, sales: false },
+  { capability: 'Manage accounts, roles & session policy', admin: true, sales: false },
 ];
 
 interface IntegrationsPageProps {
@@ -64,8 +63,7 @@ interface IntegrationsPageProps {
 }
 
 export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: IntegrationsPageProps) {
-  const isAdmin = user.role === 'admin' || user.role === 'super_admin';
-  const isSuperAdmin = user.role === 'super_admin';
+  const isAdmin = user.role === 'admin';
   const isOnline = useOnlineStatus();
 
   const [tab, setTab] = useState<IntTab>(isAdmin ? 'sheets' : 'security');
@@ -80,14 +78,12 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
   const [sheetInput, setSheetInput] = useState('');
   const [confirmSyncOpen, setConfirmSyncOpen] = useState(false);
 
-  // MFA & Security state
-  const [mfa, setMfa] = useState<(MfaStatus & { localAccount?: boolean }) | null>(null);
+  // Security & Password state
   const [policy, setPolicy] = useState<SecurityPolicy | null>(null);
-  const [enrollData, setEnrollData] = useState<{ secret: string; otpauthUri: string } | null>(null);
-  const [verifyCode, setVerifyCode] = useState('');
-  const [disableCode, setDisableCode] = useState('');
-  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
-  const [copiedSecret, setCopiedSecret] = useState(false);
+  const [timeoutHours, setTimeoutHours] = useState<string>('168');
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
 
   // Offline queue & Android backend config state
   const [queue, setQueue] = useState<OfflineMutation[]>([]);
@@ -107,9 +103,9 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
 
   const loadSecurity = useCallback(async () => {
     try {
-      const [mRes, pRes] = await Promise.all([api.mfaStatus(), api.getSecurityPolicy()]);
-      setMfa(mRes);
+      const pRes = await api.getSecurityPolicy();
       setPolicy(pRes.policy);
+      setTimeoutHours(String(Math.max(1, Math.round(pRes.policy.sessionTimeoutMinutes / 60))));
     } catch {
       // Ignore if offline
     }
@@ -244,68 +240,52 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
     }
   };
 
-  // --- MFA handlers ---
-  const handleStartEnroll = async () => {
+  // --- Password & Session Policy handlers ---
+  const handleChangePassword = async (e: FormEvent) => {
+    e.preventDefault();
     setError(null);
     setNotice(null);
-    setRecoveryCodes(null);
+    if (newPassword.length < 8) {
+      setError('New password must be at least 8 characters long.');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setError('New passwords do not match.');
+      return;
+    }
     setBusy(true);
     try {
-      const res = await api.mfaEnroll();
-      setEnrollData(res);
+      await api.changePassword({ currentPassword, newPassword });
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setNotice('Your password has been updated.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not start MFA enrollment.');
+      setError(err instanceof Error ? err.message : 'Could not change password.');
     } finally {
       setBusy(false);
     }
   };
 
-  const handleVerifyEnroll = async (e: FormEvent) => {
+  const handleSaveSessionPolicy = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    setNotice(null);
+    const hours = Number(timeoutHours);
+    if (!Number.isFinite(hours) || hours < 1 || hours > 720) {
+      setError('Enter a session timeout between 1 and 720 hours (30 days).');
+      return;
+    }
     setBusy(true);
     try {
-      const res = await api.mfaVerifyEnroll(verifyCode.trim());
-      setRecoveryCodes(res.recoveryCodes);
-      setEnrollData(null);
-      setVerifyCode('');
-      setNotice('Two-factor authentication is now enabled. Save your single-use recovery codes securely.');
-      await loadSecurity();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Invalid authenticator code.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleDisableMfa = async (e: FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setBusy(true);
-    try {
-      await api.mfaDisable(disableCode.trim());
-      setDisableCode('');
-      setNotice('Two-factor authentication disabled.');
-      await loadSecurity();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not disable MFA.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleToggleMfaPolicy = async () => {
-    if (!policy) return;
-    setError(null);
-    try {
-      const res = await api.updateSecurityPolicy({
-        requireMfaForSuperAdmin: !policy.requireMfaForSuperAdmin,
-      });
+      const res = await api.updateSecurityPolicy({ sessionTimeoutMinutes: Math.round(hours * 60) });
       setPolicy(res.policy);
-      setNotice(`Mandatory Super Admin MFA policy ${res.policy.requireMfaForSuperAdmin ? 'enabled' : 'disabled'}.`);
-      await loadSecurity();
+      setTimeoutHours(String(Math.round(res.policy.sessionTimeoutMinutes / 60)));
+      setNotice(`Session expiration updated to ${Math.round(res.policy.sessionTimeoutMinutes / 60)} hour(s).`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not update policy.');
+      setError(err instanceof Error ? err.message : 'Could not update session policy.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -354,7 +334,7 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      setNotice('Downloaded sanitized workspace backup JSON (password hashes and MFA secrets excluded).');
+      setNotice('Downloaded sanitized workspace backup JSON (password hashes and secrets excluded).');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Backup export failed.');
     } finally {
@@ -362,35 +342,24 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
     }
   };
 
-  const copySecret = async () => {
-    if (!enrollData) return;
-    try {
-      await navigator.clipboard.writeText(enrollData.secret);
-      setCopiedSecret(true);
-      window.setTimeout(() => setCopiedSecret(false), 1800);
-    } catch {
-      // Ignore
-    }
-  };
-
   return (
     <div className="space-y-6">
       <div className="bento-card p-6 space-y-1">
         <p className="font-mono text-[11px] uppercase tracking-widest text-[#B88B58]">
-          Integrations, 2FA &amp; Offline Engine
+          Integrations, Security &amp; Offline Engine
         </p>
         <h2 className="font-display text-2xl font-bold text-[#F3EDE0]">
           Google Sheets sync, security &amp; Android PWA
         </h2>
         <p className="text-xs text-[#9AA5B8]">
-          Connect Google Sheets via OAuth, enforce authenticator-app TOTP 2FA, and manage offline sync state on Android devices.
+          Connect Google Sheets via OAuth, manage password &amp; session security, and control offline sync state on Android devices.
         </p>
       </div>
 
       <div className="flex items-center gap-6 overflow-x-auto border-b border-[#1E283A] px-1">
         {[
           ...(isAdmin ? [{ id: 'sheets' as IntTab, label: 'Google Sheets Sync', icon: FileSpreadsheet }] : []),
-          { id: 'security' as IntTab, label: 'Security & 2FA', icon: ShieldCheck },
+          { id: 'security' as IntTab, label: 'Security & Password', icon: ShieldCheck },
           { id: 'offline' as IntTab, label: `Offline & Android (${queue.length})`, icon: Smartphone },
         ].map((item) => {
           const Icon = item.icon;
@@ -607,151 +576,107 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
       {tab === 'security' && (
         <div className="space-y-5">
           <div className="bento-card p-6 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
               <div>
-                <h3 className="font-display text-base font-bold text-[#F3EDE0]">Authenticator App 2FA (TOTP)</h3>
+                <h3 className="font-display text-base font-bold text-[#F3EDE0]">Change Password</h3>
                 <p className="text-xs text-[#9AA5B8]">
-                  RFC 6238 time-based one-time passwords compatible with Google Authenticator, Authy, and 1Password.
+                  Email and password authentication is active with salted password hashing, 5-attempt lockout protection, and expiring HttpOnly sessions.
                 </p>
               </div>
-              <span className={`font-mono text-xs font-bold uppercase ${mfa?.enabled ? 'text-[#2E8BFF]' : 'text-[#B88B58]'}`}>
-                {mfa?.enabled ? '2FA Enabled' : '2FA Not Enabled'}
-              </span>
+              <KeyRound className="h-5 w-5 text-[#2E8BFF] shrink-0" />
             </div>
 
-            {mfa && mfa.localAccount === false && (
+            {user.id === 'env-admin' ? (
               <div className="rounded-xl border border-[#B88B58]/40 bg-[#1B1712] p-3.5 text-xs text-[#E7C9A4]">
-                This session uses an environment or external Supabase login rather than a stored workspace user record. Configure TOTP directly inside your Supabase Auth dashboard for Supabase accounts, or create a dedicated workspace Super Admin account in Roles.
+                This owner session is configured via the server&rsquo;s <code>ADMIN_PASSCODE</code> environment variable. Update it directly in your hosting secrets to change it.
               </div>
-            )}
-
-            {recoveryCodes && (
-              <div className="rounded-xl border border-[#2E8BFF]/40 bg-[#0F1B2B] p-4 space-y-2">
-                <p className="text-xs font-semibold text-[#BFDBFE]">
-                  Save these 8 single-use recovery codes now — they will not be shown again:
-                </p>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-xs text-[#F3EDE0]">
-                  {recoveryCodes.map((code) => (
-                    <div key={code} className="rounded-lg border border-[#1E283A] bg-[#0A0D12] px-3 py-2 text-center">
-                      {code}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {!mfa?.enabled && !enrollData && mfa?.localAccount !== false && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleStartEnroll()}
-                className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-[#2E8BFF] px-5 text-xs font-bold text-[#07101E] hover:bg-[#4C9DFF]"
-              >
-                <ShieldCheck className="h-4 w-4" />
-                <span>Set up Authenticator 2FA</span>
-              </button>
-            )}
-
-            {enrollData && (
-              <form onSubmit={handleVerifyEnroll} className="rounded-xl border border-[#1E283A] bg-[#0A0D12] p-4 space-y-4">
-                <div className="space-y-1.5">
-                  <p className="text-xs font-semibold text-[#F3EDE0]">
-                    1. Add this key in your authenticator app (Time-based / 6 digits):
-                  </p>
-                  <div className="flex items-center gap-2">
-                    <code className="flex-1 break-all rounded-lg border border-[#1E283A] bg-[#111620] px-3 py-2 font-mono text-xs text-[#2E8BFF]">
-                      {enrollData.secret}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() => void copySecret()}
-                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#233046] bg-[#161D2B] text-[#F3EDE0]"
-                      aria-label="Copy secret"
-                    >
-                      {copiedSecret ? <Check className="h-4 w-4 text-[#2E8BFF]" /> : <Copy className="h-4 w-4" />}
-                    </button>
-                  </div>
-                  <p className="break-all font-mono text-[10px] text-[#6D7A90]">
-                    URI: {enrollData.otpauthUri}
-                  </p>
-                </div>
-                <div className="space-y-1.5 max-w-xs">
-                  <label className="text-xs font-semibold text-[#C7D0DE]">
-                    2. Enter the 6-digit code to activate:
-                  </label>
+            ) : (
+              <form onSubmit={handleChangePassword} className="grid grid-cols-1 sm:grid-cols-3 gap-4 max-w-3xl">
+                <div>
+                  <label className="block text-xs font-semibold text-[#C7D0DE]">Current password</label>
                   <input
                     required
-                    inputMode="numeric"
-                    maxLength={6}
-                    value={verifyCode}
-                    onChange={(e) => setVerifyCode(e.target.value.replace(/\D/g, ''))}
-                    placeholder="123456"
-                    className={`${INPUT} font-mono tracking-widest`}
+                    type="password"
+                    autoComplete="current-password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    placeholder="Enter current password"
+                    className={INPUT}
                   />
                 </div>
-                <div className="flex gap-2">
-                  <button type="submit" disabled={busy || verifyCode.length < 6} className="rounded-xl bg-[#2E8BFF] px-5 py-2 text-xs font-bold text-[#07101E] disabled:opacity-40">
-                    Verify &amp; Enable 2FA
-                  </button>
-                  <button type="button" onClick={() => setEnrollData(null)} className="px-4 py-2 text-xs text-[#9AA5B8]">
-                    Cancel
+                <div>
+                  <label className="block text-xs font-semibold text-[#C7D0DE]">New password (min 8 chars)</label>
+                  <input
+                    required
+                    minLength={8}
+                    type="password"
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Minimum 8 characters"
+                    className={INPUT}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#C7D0DE]">Confirm new password</label>
+                  <input
+                    required
+                    minLength={8}
+                    type="password"
+                    autoComplete="new-password"
+                    value={confirmNewPassword}
+                    onChange={(e) => setConfirmNewPassword(e.target.value)}
+                    placeholder="Repeat new password"
+                    className={INPUT}
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-[#2E8BFF] px-5 text-xs font-bold text-[#07101E] hover:bg-[#4C9DFF] disabled:opacity-50"
+                  >
+                    <KeyRound className="h-4 w-4" />
+                    <span>{busy ? 'Updating...' : 'Update Password'}</span>
                   </button>
                 </div>
               </form>
             )}
+          </div>
 
-            {mfa?.enabled && (
-              <div className="space-y-3 border-t border-[#1E283A] pt-4">
+          {policy && (
+            <div className="bento-card p-6 flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
+              <div>
+                <h3 className="font-display text-sm font-bold text-[#F3EDE0]">Session Expiration Policy</h3>
                 <p className="text-xs text-[#9AA5B8]">
-                  Recovery codes remaining: <strong className="font-mono text-[#F3EDE0]">{mfa.recoveryCodesRemaining}</strong>
+                  Controls how long signed-in web and mobile sessions remain valid before requiring email and password login again.
                 </p>
-                <form onSubmit={handleDisableMfa} className="flex flex-col sm:flex-row sm:items-end gap-2.5 max-w-md">
-                  <div className="flex-1">
-                    <label className="text-xs font-semibold text-[#C7D0DE]">Current 6-digit code (to disable)</label>
+              </div>
+              {isAdmin ? (
+                <form onSubmit={handleSaveSessionPolicy} className="flex items-end gap-2.5 shrink-0">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#C7D0DE]">Timeout (hours)</label>
                     <input
-                      required
-                      inputMode="numeric"
-                      maxLength={6}
-                      value={disableCode}
-                      onChange={(e) => setDisableCode(e.target.value.replace(/\D/g, ''))}
-                      placeholder="123456"
-                      className={`${INPUT} font-mono`}
+                      type="number"
+                      min={1}
+                      max={720}
+                      value={timeoutHours}
+                      onChange={(e) => setTimeoutHours(e.target.value)}
+                      className="mt-1 w-28 rounded-xl border border-[#1E283A] bg-[#0A0D12] px-3 py-2 text-sm font-mono text-[#F3EDE0] focus:border-[#2E8BFF] focus:outline-none"
                     />
                   </div>
                   <button
                     type="submit"
-                    disabled={busy || disableCode.length < 6}
-                    className="min-h-[42px] rounded-xl border border-[#B88B58]/50 bg-[#1B1712] px-4 text-xs font-semibold text-[#E7C9A4] disabled:opacity-40"
+                    disabled={busy}
+                    className="min-h-[40px] rounded-xl border border-[#233046] bg-[#161D2B] px-4 text-xs font-semibold text-[#F3EDE0] hover:border-[#2E8BFF]/60 disabled:opacity-40"
                   >
-                    Disable 2FA
+                    Save
                   </button>
                 </form>
-              </div>
-            )}
-          </div>
-
-          {policy && (
-            <div className="bento-card p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-              <div>
-                <h3 className="font-display text-sm font-bold text-[#F3EDE0]">Mandatory Super Admin 2FA Policy</h3>
-                <p className="text-xs text-[#9AA5B8]">
-                  Prevents Super Admin accounts from disabling authenticator-app 2FA without updating security policy.
-                </p>
-              </div>
-              {isSuperAdmin ? (
-                <label className="flex items-center gap-2 text-xs font-semibold text-[#F3EDE0] cursor-pointer shrink-0">
-                  <input
-                    type="checkbox"
-                    checked={policy.requireMfaForSuperAdmin}
-                    onChange={() => void handleToggleMfaPolicy()}
-                    className="h-4 w-4 accent-[#2E8BFF]"
-                  />
-                  <span>{policy.requireMfaForSuperAdmin ? 'Required' : 'Optional'}</span>
-                </label>
               ) : (
-                <span className="inline-flex items-center gap-1.5 text-xs text-[#6D7A90]">
+                <span className="inline-flex items-center gap-1.5 text-xs text-[#6D7A90] shrink-0">
                   <Lock className="h-3.5 w-3.5" />
-                  <span>Super Admin only ({policy.requireMfaForSuperAdmin ? 'Required' : 'Optional'})</span>
+                  <span>Admin only ({Math.round(policy.sessionTimeoutMinutes / 60)}h)</span>
                 </span>
               )}
             </div>
@@ -759,24 +684,22 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
 
           <div className="bento-card overflow-x-auto">
             <div className="px-6 py-4 border-b border-[#1E283A]">
-              <h3 className="font-display text-sm font-bold text-[#F3EDE0]">Fine-Grained Role Permissions Matrix</h3>
+              <h3 className="font-display text-sm font-bold text-[#F3EDE0]">Role Permissions Matrix</h3>
             </div>
-            <table className="w-full min-w-[540px] text-left text-xs">
+            <table className="w-full min-w-[460px] text-left text-xs">
               <thead className="bg-[#0D1119] uppercase tracking-wider text-[#9AA5B8]">
                 <tr>
                   <th className="px-6 py-3 font-semibold">Capability</th>
-                  <th className="px-4 py-3 font-semibold text-center">Super Admin</th>
                   <th className="px-4 py-3 font-semibold text-center">Admin</th>
-                  <th className="px-4 py-3 font-semibold text-center">Staff</th>
+                  <th className="px-4 py-3 font-semibold text-center">Sales</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#1E283A]">
                 {PERMISSION_MATRIX.map((row) => (
                   <tr key={row.capability}>
                     <td className="px-6 py-3 text-[#C7D0DE]">{row.capability}</td>
-                    <td className="px-4 py-3 text-center font-mono">{row.superAdmin ? <span className="text-[#2E8BFF]">Allow</span> : <span className="text-[#6D7A90]">Deny</span>}</td>
                     <td className="px-4 py-3 text-center font-mono">{row.admin ? <span className="text-[#2E8BFF]">Allow</span> : <span className="text-[#6D7A90]">Deny</span>}</td>
-                    <td className="px-4 py-3 text-center font-mono">{row.staff ? <span className="text-[#2E8BFF]">Allow</span> : <span className="text-[#6D7A90]">Deny</span>}</td>
+                    <td className="px-4 py-3 text-center font-mono">{row.sales ? <span className="text-[#2E8BFF]">Allow</span> : <span className="text-[#6D7A90]">Deny</span>}</td>
                   </tr>
                 ))}
               </tbody>
@@ -894,7 +817,7 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
               <div>
                 <h3 className="font-display text-sm font-bold text-[#F3EDE0]">Workspace Backup Export</h3>
                 <p className="text-xs text-[#9AA5B8]">
-                  Download a sanitized JSON snapshot of authorized business records (excludes password hashes and MFA secrets).
+                  Download a sanitized JSON snapshot of authorized business records (excludes password hashes and server credentials).
                 </p>
               </div>
               <button

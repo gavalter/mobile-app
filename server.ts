@@ -15,13 +15,15 @@ import {
 import {
   checkLoginLockout,
   clearFailedLogins,
+  clearFailedLoginsForEmail,
+  clearSessionCookie,
   hashPassword,
-  isMfaEncryptionConfigured,
   isSessionSecretConfigured,
   recordFailedLogin,
   requireAdmin,
   requireAuth,
-  signMfaPendingToken,
+  revokeToken,
+  setSessionCookie,
   signToken,
   timingSafeEqualString,
   toPublicUser,
@@ -32,7 +34,9 @@ import {
   isSupabaseConfigured,
   probeSupabaseConnection,
   sbAddLeadLog,
+  sbAdminResetPassword,
   sbAppendAudit,
+  sbChangePassword,
   sbCreateLead,
   sbDeduplicateLeads,
   sbDeleteLead,
@@ -361,12 +365,21 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '2mb' }));
 
-  // CORS allowlist for Android Capacitor WebView & optional custom domains
+  // CORS allowlist for Android Capacitor WebView, APP_URL, and optional custom domains
+  const appUrlOrigin = (() => {
+    try {
+      const raw = (process.env.APP_URL || '').trim();
+      return raw ? new URL(raw).origin : '';
+    } catch {
+      return '';
+    }
+  })();
   const allowedOrigins = new Set<string>([
     'capacitor://localhost',
     'ionic://localhost',
     'https://localhost',
-    'http://localhost',
+    ...(process.env.NODE_ENV !== 'production' ? ['http://localhost'] : []),
+    ...(appUrlOrigin ? [appUrlOrigin] : []),
     ...(process.env.ALLOWED_ORIGINS || '')
       .split(',')
       .map((s) => s.trim())
@@ -376,8 +389,9 @@ async function startServer() {
     const origin = req.headers.origin;
     if (origin && allowedOrigins.has(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Google-Access-Token');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Google-Access-Token, X-Requested-With');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
       if (req.method === 'OPTIONS') {
         res.status(204).end();
@@ -386,6 +400,10 @@ async function startServer() {
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    if (process.env.NODE_ENV === 'production' && isHttps) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     next();
   });
 
@@ -398,7 +416,6 @@ async function startServer() {
       supabaseConfigured: isSupabaseConfigured(),
       geminiConfigured: isGeminiConfigured(),
       sessionSecretConfigured: isSessionSecretConfigured(),
-      mfaEncryptionConfigured: isMfaEncryptionConfigured(),
       uptimeSec: Math.round(process.uptime()),
       timestamp: new Date().toISOString(),
     });
@@ -458,6 +475,7 @@ async function startServer() {
     if (isSupabaseConfigured()) {
       try {
         const result = await sbSetupAdmin({ name, email, password });
+        if (result.token) setSessionCookie(res, result.token);
         res.status(201).json(result);
         return;
       } catch (err) {
@@ -482,7 +500,7 @@ async function startServer() {
       id: crypto.randomUUID(),
       name,
       email,
-      role: 'super_admin' as const,
+      role: 'admin' as const,
       passwordHash: hash,
       passwordSalt: salt,
       createdAt: new Date().toISOString(),
@@ -490,23 +508,24 @@ async function startServer() {
     state.users.push(userRecord);
     appendActivity(state, {
       actorName: name,
-      action: 'created super admin workspace',
+      action: 'created admin workspace',
       target: 'Gavalter AI',
       category: 'auth',
     });
     appendAudit(state, {
       actorId: userRecord.id,
       actorName: name,
-      actorRole: 'super_admin',
+      actorRole: 'admin',
       action: 'admin_setup',
       entityType: 'user',
       entityId: userRecord.id,
-      details: `Initial super admin account claimed for ${email}`,
+      details: `Initial admin account claimed for ${email}`,
     });
     saveStore(state);
 
     const publicUser = toPublicUser(userRecord);
-    const token = signToken(publicUser);
+    const token = signToken(publicUser, state.securityPolicy?.sessionTimeoutMinutes || 60 * 24 * 7);
+    setSessionCookie(res, token, state.securityPolicy?.sessionTimeoutMinutes || 60 * 24 * 7);
     res.status(201).json({ token, user: publicUser });
   });
 
@@ -539,6 +558,7 @@ async function startServer() {
           return;
         }
         clearFailedLogins(lockoutKey);
+        if (result.token) setSessionCookie(res, result.token);
         res.json(result);
         return;
       } catch {
@@ -557,14 +577,15 @@ async function startServer() {
           id: 'env-admin',
           name: 'Workspace Owner',
           email: getEnvAdminEmail(),
-          role: 'super_admin' as const,
+          role: 'admin' as const,
           createdAt: new Date().toISOString(),
         };
         const token = signToken(publicUser, ttlMinutes);
+        setSessionCookie(res, token, ttlMinutes);
         appendAudit(state, {
           actorId: publicUser.id,
           actorName: publicUser.name,
-          actorRole: 'super_admin',
+          actorRole: 'admin',
           action: 'login',
           entityType: 'session',
           entityId: publicUser.id,
@@ -589,13 +610,8 @@ async function startServer() {
 
     clearFailedLogins(lockoutKey);
     const publicUser = toPublicUser(found);
-    if (found.mfaEnabled && found.mfaSecret) {
-      const mfaToken = signMfaPendingToken(publicUser);
-      res.json({ mfaRequired: true, mfaToken, user: publicUser });
-      return;
-    }
-
     const token = signToken(publicUser, ttlMinutes);
+    setSessionCookie(res, token, ttlMinutes);
     appendAudit(state, {
       actorId: publicUser.id,
       actorName: publicUser.name,
@@ -613,7 +629,118 @@ async function startServer() {
     res.json({ user: req.user });
   });
 
+  app.post('/api/auth/change-password', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    if (!currentPassword || !newPassword) {
+      res.status(400).json({ error: 'Enter both your current and new password.' });
+      return;
+    }
+    if (newPassword.length < 8) {
+      res.status(400).json({ error: 'New password must be at least 8 characters long.' });
+      return;
+    }
+    if (currentPassword === newPassword) {
+      res.status(400).json({ error: 'Choose a new password different from your current one.' });
+      return;
+    }
+
+    if (isSupabaseConfigured()) {
+      const result = await sbChangePassword(req.user.id, req.user.email, currentPassword, newPassword, req.user.role);
+      if (!result.ok) {
+        res.status(400).json({ error: result.error || 'Could not update password.' });
+        return;
+      }
+      clearFailedLoginsForEmail(req.user.email);
+      res.json({ ok: true });
+      return;
+    }
+
+    if (req.user.id === 'env-admin') {
+      res.status(400).json({
+        error: 'This owner login is managed via the ADMIN_PASSCODE environment secret. Update it in your hosting/server secrets.',
+      });
+      return;
+    }
+
+    const state = loadStore();
+    const user = state.users.find((u) => u.id === req.user!.id);
+    if (!user || !verifyPassword(currentPassword, user.passwordHash, user.passwordSalt)) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+    const { hash, salt } = hashPassword(newPassword);
+    user.passwordHash = hash;
+    user.passwordSalt = salt;
+    clearFailedLoginsForEmail(user.email);
+    appendAudit(state, {
+      actorId: user.id,
+      actorName: user.name,
+      actorRole: user.role,
+      action: 'password_changed',
+      entityType: 'user',
+      entityId: user.id,
+      details: `Updated password for ${user.email}`,
+    });
+    saveStore(state);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/team/:id/reset-password', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const targetId = sanitizeText(req.params.id, 120);
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    if (newPassword.length < 8) {
+      res.status(400).json({ error: 'New password must be at least 8 characters long.' });
+      return;
+    }
+    if (targetId === 'env-admin') {
+      res.status(400).json({
+        error: 'Environment owner passcode must be updated via the ADMIN_PASSCODE secret.',
+      });
+      return;
+    }
+
+    if (isSupabaseConfigured() && req.user) {
+      const result = await sbAdminResetPassword(targetId, newPassword, req.user);
+      if (!result.ok) {
+        res.status(400).json({ error: result.error || 'Could not reset password.' });
+        return;
+      }
+      if (result.targetEmail) clearFailedLoginsForEmail(result.targetEmail);
+      res.json({ ok: true });
+      return;
+    }
+
+    const state = loadStore();
+    const target = state.users.find((u) => u.id === targetId);
+    if (!target) {
+      res.status(404).json({ error: 'Team member not found.' });
+      return;
+    }
+    const { hash, salt } = hashPassword(newPassword);
+    target.passwordHash = hash;
+    target.passwordSalt = salt;
+    clearFailedLoginsForEmail(target.email);
+    appendAudit(state, {
+      actorId: req.user!.id,
+      actorName: req.user!.name,
+      actorRole: req.user!.role,
+      action: 'password_reset',
+      entityType: 'user',
+      entityId: target.id,
+      details: `Reset password for ${target.email}`,
+    });
+    saveStore(state);
+    res.json({ ok: true });
+  });
+
   app.post('/api/auth/logout', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    revokeToken(req.accessToken);
+    clearSessionCookie(res);
     if (isSupabaseConfigured() && req.user) {
       await sbAppendAudit({
         actorId: req.user.id,
@@ -1491,7 +1618,7 @@ async function startServer() {
   // --- Final Phase: Products CRUD, Orders, Approvals, Analytics, Team, Audit, Settings, AI Quotes ---
   registerFinalPhaseRoutes(app);
 
-  // --- Complete Business OS: Customers, Suppliers, Procurement, Expenses/P&L, Warranty, Traceability, MFA, Sheets ---
+  // --- Complete Business OS: Customers, Suppliers, Procurement, Expenses/P&L, Warranty, Traceability, Sheets ---
   registerOsRoutes(app);
 
   // Mount Vite middleware in development, static dist in production

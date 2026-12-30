@@ -447,7 +447,6 @@ export async function sbGetSecurityPolicy(): Promise<SecurityPolicy> {
   if (!data) return defaultSecurityPolicy();
   const r = data as Record<string, unknown>;
   return {
-    requireMfaForSuperAdmin: r.require_mfa_for_super_admin !== false,
     sessionTimeoutMinutes: Number(r.session_timeout_minutes) || 60 * 24 * 7,
     updatedAt: String(r.updated_at || new Date().toISOString()),
   };
@@ -457,13 +456,11 @@ export async function sbSaveSecurityPolicy(patch: Partial<SecurityPolicy>): Prom
   const admin = getAdminClient();
   const current = await sbGetSecurityPolicy();
   const next: SecurityPolicy = {
-    requireMfaForSuperAdmin: patch.requireMfaForSuperAdmin ?? current.requireMfaForSuperAdmin,
     sessionTimeoutMinutes: patch.sessionTimeoutMinutes ?? current.sessionTimeoutMinutes,
     updatedAt: new Date().toISOString(),
   };
   const { error } = await admin.from('business_security_policy').upsert({
     id: 'default',
-    require_mfa_for_super_admin: next.requireMfaForSuperAdmin,
     session_timeout_minutes: next.sessionTimeoutMinutes,
     updated_at: next.updatedAt,
   });

@@ -255,8 +255,8 @@ export function AiAssistantDrawer({ open, onClose, user, contextPage }: AiAssist
               </div>
             </div>
 
-            {/* Tab switcher (only show Diagnostics tab for admins/super admins) */}
-            {(user.role === 'admin' || user.role === 'super_admin') && (
+            {/* Tab switcher (only show Diagnostics tab for admins) */}
+            {user.role === 'admin' && (
               <div className="flex items-center gap-6 border-b border-[#1E283A] px-5">
                 <button
                   type="button"

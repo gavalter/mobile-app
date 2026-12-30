@@ -26,7 +26,7 @@ const ACTION_LABELS: Record<ApprovalRequest['actionType'], string> = {
 };
 
 export function ApprovalsPage({ user, onChanged }: ApprovalsPageProps) {
-  const isAdmin = user.role === 'admin' || user.role === 'super_admin';
+  const isAdmin = user.role === 'admin';
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);

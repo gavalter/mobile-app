@@ -8,6 +8,7 @@ import {
   X,
   CheckCircle2,
   AlertTriangle,
+  KeyRound,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatRelativeTime } from '../lib/format';
@@ -19,8 +20,7 @@ const INPUT =
   'mt-1 w-full rounded-xl border border-[#1E283A] bg-[#0A0D12] px-3.5 py-2.5 text-sm text-[#F3EDE0] placeholder:text-[#5C6980] focus:border-[#2E8BFF] focus:outline-none';
 
 export function RolesPage({ user }: { user: AuthUser }) {
-  const isAdmin = user.role === 'admin' || user.role === 'super_admin';
-  const isSuperAdmin = user.role === 'super_admin';
+  const isAdmin = user.role === 'admin';
   const [tab, setTab] = useState<Tab>('team');
   const [members, setMembers] = useState<TeamMember[]>([]);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
@@ -35,6 +35,8 @@ export function RolesPage({ user }: { user: AuthUser }) {
   const [newEmail, setNewEmail] = useState('');
   const [newPass, setNewPass] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('sales');
+  const [resetTarget, setResetTarget] = useState<TeamMember | null>(null);
+  const [resetPass, setResetPass] = useState('');
 
   const loadAll = async () => {
     setError(null);
@@ -82,8 +84,7 @@ export function RolesPage({ user }: { user: AuthUser }) {
   };
 
   const handleRoleToggle = async (member: TeamMember) => {
-    const nextRole: UserRole =
-      member.role === 'admin' || member.role === 'super_admin' ? 'sales' : 'admin';
+    const nextRole: UserRole = member.role === 'admin' ? 'sales' : 'admin';
     setError(null);
     setNotice(null);
     try {
@@ -92,6 +93,28 @@ export function RolesPage({ user }: { user: AuthUser }) {
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not update role.');
+    }
+  };
+
+  const handleResetPassword = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!resetTarget) return;
+    if (resetPass.length < 8) {
+      setError('New password must be at least 8 characters.');
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.resetMemberPassword(resetTarget.id, resetPass);
+      setNotice(`Reset password for ${resetTarget.email}.`);
+      setResetTarget(null);
+      setResetPass('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not reset password.');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -211,33 +234,43 @@ export function RolesPage({ user }: { user: AuthUser }) {
                   <td className="px-4 py-4">
                     <span
                       className={`font-mono uppercase tracking-wider font-semibold ${
-                        m.role === 'super_admin' || m.role === 'admin' ? 'text-[#2E8BFF]' : 'text-[#B88B58]'
+                        m.role === 'admin' ? 'text-[#2E8BFF]' : 'text-[#B88B58]'
                       }`}
                     >
-                      {m.role === 'super_admin' ? 'Super Admin' : m.role}
+                      {m.role === 'admin' ? 'Admin' : 'Sales'}
                     </span>
                   </td>
                   <td className="px-4 py-4 text-[#9AA5B8]">
-                    {m.role === 'super_admin'
-                      ? 'Owner · Full access · Security policy · MFA mandate · Approvals · Audit'
-                      : m.role === 'admin'
-                        ? 'Full access · Approvals · Pricing · Payments · Audit'
-                        : 'CRM & Drafts · Proposals routed to Admin approval'}
+                    {m.role === 'admin'
+                      ? 'Full access · Session policy · Approvals · Pricing · Payments · Audit'
+                      : 'CRM & Drafts · Proposals routed to Admin approval'}
                   </td>
                   {isAdmin && (
                     <td className="px-6 py-4 text-right">
-                      {m.id !== user.id && m.id !== 'env-admin' && (isSuperAdmin || m.role !== 'super_admin') ? (
-                        <button
-                          type="button"
-                          onClick={() => void handleRoleToggle(m)}
-                          className="min-h-[32px] rounded-lg border border-[#233046] bg-[#161D2B] px-3 text-xs font-semibold text-[#F3EDE0] hover:border-[#2E8BFF]/60"
-                        >
-                          Switch to {m.role === 'admin' || m.role === 'super_admin' ? 'Sales' : 'Admin'}
-                        </button>
+                      {m.id !== user.id && m.id !== 'env-admin' ? (
+                        <div className="inline-flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setResetTarget(m);
+                              setResetPass('');
+                              setError(null);
+                            }}
+                            className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-[#233046] bg-[#161D2B] px-2.5 text-xs font-semibold text-[#C7D0DE] hover:border-[#2E8BFF]/60"
+                          >
+                            <KeyRound className="h-3.5 w-3.5" />
+                            <span>Reset Password</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleRoleToggle(m)}
+                            className="min-h-[32px] rounded-lg border border-[#233046] bg-[#161D2B] px-3 text-xs font-semibold text-[#F3EDE0] hover:border-[#2E8BFF]/60"
+                          >
+                            Switch to {m.role === 'admin' ? 'Sales' : 'Admin'}
+                          </button>
+                        </div>
                       ) : (
-                        <span className="text-[11px] text-[#6D7A90]">
-                          {m.id === user.id || m.id === 'env-admin' ? 'Current session' : 'Protected'}
-                        </span>
+                        <span className="text-[11px] text-[#6D7A90]">Current session</span>
                       )}
                     </td>
                   )}
@@ -408,8 +441,7 @@ export function RolesPage({ user }: { user: AuthUser }) {
                 <label className="block text-xs font-semibold text-[#C7D0DE]">Role</label>
                 <select value={newRole} onChange={(e) => setNewRole(e.target.value as UserRole)} className={INPUT}>
                   <option value="sales">Sales Staff (Approval-gated)</option>
-                  <option value="admin">Administrator (Full control)</option>
-                  {isSuperAdmin && <option value="super_admin">Super Admin (Owner &amp; MFA policy)</option>}
+                  <option value="admin">Admin (Full control)</option>
                 </select>
               </div>
               <div className="flex justify-end gap-2 pt-2">
@@ -422,6 +454,52 @@ export function RolesPage({ user }: { user: AuthUser }) {
                   className="rounded-xl bg-[#2E8BFF] px-5 py-2 text-xs font-bold text-[#07101E]"
                 >
                   {saving ? 'Adding...' : 'Create account'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {resetTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#04060A]/75 p-4 backdrop-blur-xs"
+          onClick={() => setResetTarget(null)}
+        >
+          <div className="bento-card w-full max-w-md p-6 text-[#F3EDE0]" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="font-display text-lg font-bold">Reset password</h3>
+                <p className="mt-1 text-xs text-[#9AA5B8]">{resetTarget.name} · {resetTarget.email}</p>
+              </div>
+              <button type="button" onClick={() => setResetTarget(null)} className="text-[#9AA5B8]">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handleResetPassword} className="mt-4 space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-[#C7D0DE]">New password (min 8 chars)</label>
+                <input
+                  required
+                  minLength={8}
+                  type="password"
+                  autoComplete="new-password"
+                  value={resetPass}
+                  onChange={(e) => setResetPass(e.target.value)}
+                  placeholder="Minimum 8 characters"
+                  className={INPUT}
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setResetTarget(null)} className="px-4 py-2 text-xs text-[#9AA5B8]">
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="rounded-xl bg-[#2E8BFF] px-5 py-2 text-xs font-bold text-[#07101E]"
+                >
+                  {saving ? 'Resetting...' : 'Reset password'}
                 </button>
               </div>
             </form>

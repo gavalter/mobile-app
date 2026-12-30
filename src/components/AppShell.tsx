@@ -317,11 +317,7 @@ export function AppShell({
                   <div className="font-display text-sm font-bold">{user.name}</div>
                   <div className="text-xs text-[#9AA5B8]">
                     {user.email} ·{' '}
-                    {user.role === 'super_admin'
-                      ? 'Super Admin'
-                      : user.role === 'admin'
-                        ? 'Admin'
-                        : 'Sales'}
+                    {user.role === 'admin' ? 'Admin' : 'Sales'}
                   </div>
                 </div>
                 <button

@@ -7,24 +7,26 @@ import {
   saveStore,
 } from './store.ts';
 import {
-  buildOtpAuthUri,
-  decryptMfaSecret,
-  encryptMfaSecret,
-  generateRecoveryCodes,
-  generateTotpSecret,
-  hashRecoveryCode,
   isAdminRole,
   requireAdmin,
   requireAuth,
-  requireSuperAdmin,
-  signToken,
-  timingSafeEqualString,
   toPublicUser,
-  verifyMfaPendingToken,
-  verifyTotpToken,
   type AuthenticatedRequest,
 } from './auth.ts';
-import { isSupabaseConfigured } from './supabase.ts';
+import {
+  isSupabaseConfigured,
+  sbAppendAudit,
+  sbListLeads,
+  sbListProducts,
+  sbUpdateLead,
+} from './supabase.ts';
+import {
+  orderTotalUgx,
+  sbGetSettings,
+  sbListApprovals,
+  sbListAuditLog,
+  sbListOrders,
+} from './supabase-ext.ts';
 import {
   sbAppendSheetSyncLog,
   sbCreateCustomer,
@@ -145,9 +147,29 @@ async function googleSheetsFetch(
   throw lastError ?? new Error('Google Sheets request failed.');
 }
 
-function sheetTabData(): Record<GoogleSheetsTabName, string[][]> {
-  const s = loadStore();
-  const leads = s.leads;
+async function sheetTabData(): Promise<Record<GoogleSheetsTabName, string[][]>> {
+  const useSb = isSupabaseConfigured();
+  const s = useSb ? null : loadStore();
+  const [leads, customers, products, suppliers, orders, expenses, warrantyClaims] = useSb
+    ? await Promise.all([
+        sbListLeads(),
+        sbListCustomers(),
+        sbListProducts(),
+        sbListSuppliers(),
+        sbListOrders(),
+        sbListExpenses(),
+        sbListWarrantyClaims(),
+      ])
+    : [
+        s!.leads,
+        s!.customers,
+        s!.products,
+        s!.suppliers,
+        s!.orders,
+        s!.expenses,
+        s!.warrantyClaims,
+      ];
+
   const outreachRows: string[][] = [
     ['Log ID', 'Lead ID', 'Company', 'Type', 'Summary', 'Due Date', 'Completed', 'Created By', 'Created At'],
   ];
@@ -167,17 +189,14 @@ function sheetTabData(): Record<GoogleSheetsTabName, string[][]> {
     }
   }
 
-  const confirmedOrders = s.orders.filter((o) =>
+  const confirmedOrders = orders.filter((o) =>
     o.status === 'paid' || o.status === 'dispatched' || o.status === 'delivered'
   );
-  const confirmedRevenue = confirmedOrders.reduce(
-    (sum, o) => sum + o.quantity * o.unitPriceUgx + (o.deliveryFeeUgx || 0),
-    0
-  );
-  const totalCollected = s.orders
+  const confirmedRevenue = confirmedOrders.reduce((sum, o) => sum + orderTotalUgx(o), 0);
+  const totalCollected = orders
     .filter((o) => o.status !== 'cancelled')
     .reduce((sum, o) => sum + (o.amountPaidUgx || 0), 0);
-  const totalExpenses = s.expenses.reduce((sum, e) => sum + e.amountUgx, 0);
+  const totalExpenses = expenses.reduce((sum, e) => sum + e.amountUgx, 0);
 
   return {
     Leads: [
@@ -201,7 +220,7 @@ function sheetTabData(): Record<GoogleSheetsTabName, string[][]> {
     Outreach: outreachRows,
     Customers: [
       ['ID', 'Lead ID', 'Company', 'Contact', 'Phone', 'Email', 'Location', 'Industry', 'Tax ID', 'Created At'],
-      ...s.customers.map((c) => [
+      ...customers.map((c) => [
         c.id,
         c.leadId || '',
         c.companyName,
@@ -216,7 +235,7 @@ function sheetTabData(): Record<GoogleSheetsTabName, string[][]> {
     ],
     Products: [
       ['ID', 'SKU', 'Name', 'Category', 'Lead Product', 'Unit Price (UGX)', 'Supplier Cost (UGX)', 'Delivery Cost (UGX)', 'Landed Cost (UGX)', 'Supplier', 'Verification', 'Updated At'],
-      ...s.products.map((p) => [
+      ...products.map((p) => [
         p.id,
         p.sku,
         p.name,
@@ -233,7 +252,7 @@ function sheetTabData(): Record<GoogleSheetsTabName, string[][]> {
     ],
     Suppliers: [
       ['ID', 'Name', 'Contact', 'Phone', 'Email', 'Country', 'City', 'Categories', 'Lead Time (Days)', 'Verification', 'Updated At'],
-      ...s.suppliers.map((sup) => [
+      ...suppliers.map((sup) => [
         sup.id,
         sup.name,
         sup.contactPerson,
@@ -249,7 +268,7 @@ function sheetTabData(): Record<GoogleSheetsTabName, string[][]> {
     ],
     Quotations: [
       ['ID', 'Order Number', 'Lead ID', 'Customer', 'Product', 'Qty', 'Unit Price (UGX)', 'Delivery Fee (UGX)', 'Total (UGX)', 'Status', 'Created At'],
-      ...s.orders
+      ...orders
         .filter((o) => o.status === 'quote' || o.status === 'awaiting_payment')
         .map((o) => [
           o.id,
@@ -260,14 +279,14 @@ function sheetTabData(): Record<GoogleSheetsTabName, string[][]> {
           String(o.quantity),
           String(o.unitPriceUgx),
           String(o.deliveryFeeUgx),
-          String(o.quantity * o.unitPriceUgx + o.deliveryFeeUgx),
+          String(orderTotalUgx(o)),
           o.status,
           o.createdAt,
         ]),
     ],
     Orders: [
       ['ID', 'Order Number', 'Lead ID', 'Customer', 'Phone', 'Product', 'Qty', 'Total (UGX)', 'Paid (UGX)', 'Status', 'Delivery Status', 'Approved By', 'Updated At'],
-      ...s.orders.map((o) => [
+      ...orders.map((o) => [
         o.id,
         o.orderNumber,
         o.leadId || '',
@@ -275,7 +294,7 @@ function sheetTabData(): Record<GoogleSheetsTabName, string[][]> {
         o.customerPhone,
         o.productName,
         String(o.quantity),
-        String(o.quantity * o.unitPriceUgx + o.deliveryFeeUgx),
+        String(orderTotalUgx(o)),
         String(o.amountPaidUgx),
         o.status,
         o.deliveryStatus,
@@ -285,10 +304,10 @@ function sheetTabData(): Record<GoogleSheetsTabName, string[][]> {
     ],
     Payments: [
       ['Order ID', 'Order Number', 'Customer', 'Amount Paid (UGX)', 'Order Total (UGX)', 'Balance (UGX)', 'Method', 'Reference', 'Approved By', 'Approved At'],
-      ...s.orders
+      ...orders
         .filter((o) => o.amountPaidUgx > 0)
         .map((o) => {
-          const total = o.quantity * o.unitPriceUgx + o.deliveryFeeUgx;
+          const total = orderTotalUgx(o);
           return [
             o.id,
             o.orderNumber,
@@ -305,7 +324,7 @@ function sheetTabData(): Record<GoogleSheetsTabName, string[][]> {
     ],
     Expenses: [
       ['ID', 'Title', 'Category', 'Amount (UGX)', 'Order ID', 'Supplier ID', 'Payment Method', 'Reference', 'Date', 'Approved By'],
-      ...s.expenses.map((e) => [
+      ...expenses.map((e) => [
         e.id,
         e.title,
         e.category,
@@ -320,7 +339,7 @@ function sheetTabData(): Record<GoogleSheetsTabName, string[][]> {
     ],
     Logistics: [
       ['Order ID', 'Order Number', 'Customer', 'Phone', 'Delivery Address', 'Delivery Status', 'Order Status', 'Updated At'],
-      ...s.orders.map((o) => [
+      ...orders.map((o) => [
         o.id,
         o.orderNumber,
         o.customerName,
@@ -334,26 +353,44 @@ function sheetTabData(): Record<GoogleSheetsTabName, string[][]> {
     'Sales reports': [
       ['Metric', 'Value', 'Generated At'],
       ['Total Leads', String(leads.length), new Date().toISOString()],
-      ['Customers', String(s.customers.length), new Date().toISOString()],
+      ['Customers', String(customers.length), new Date().toISOString()],
       ['Confirmed Orders', String(confirmedOrders.length), new Date().toISOString()],
       ['Confirmed Revenue (UGX)', String(confirmedRevenue), new Date().toISOString()],
       ['Total Collected (UGX)', String(totalCollected), new Date().toISOString()],
       ['Total Expenses (UGX)', String(totalExpenses), new Date().toISOString()],
-      ['Open Warranty Tickets', String(s.warrantyClaims.filter((w) => w.status !== 'resolved' && w.status !== 'closed').length), new Date().toISOString()],
+      ['Open Warranty Tickets', String(warrantyClaims.filter((w) => w.status !== 'resolved' && w.status !== 'closed').length), new Date().toISOString()],
     ],
   };
 }
 
+export interface SheetSyncConflict {
+  tab: string;
+  id: string;
+  sheetUpdatedAt: string;
+  dbUpdatedAt: string;
+}
+
+function sanitizeSheetCell(raw: string): string {
+  const s = String(raw ?? '');
+  if (!s) return '';
+  if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s)) {
+    return `'${s}`;
+  }
+  return s;
+}
+
 /**
  * Syncs rows into a single tab preserving any unrelated existing rows outside our stable record IDs.
- * Uses column A as the stable unique record ID for upsert-based duplicate prevention.
+ * Uses column A as the stable unique record ID for upsert-based duplicate prevention,
+ * RAW input mode + formula-injection sanitization, and non-destructive timestamp conflict detection.
+ * Supabase remains the primary source of truth.
  */
 async function syncTabUpsert(
   spreadsheetId: string,
   tabName: string,
   rows: string[][],
   accessToken: string
-): Promise<number> {
+): Promise<{ count: number; conflicts: SheetSyncConflict[] }> {
   const encodedRange = encodeURIComponent(`'${tabName}'!A1:Z5000`);
   const existingRes = await googleSheetsFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodedRange}`,
@@ -366,20 +403,32 @@ async function syncTabUpsert(
   }
 
   const header = rows[0]!;
-  const incomingData = rows.slice(1);
+  const updatedIdx = header.findIndex((h) => h === 'Updated At');
+  const incomingData = rows.slice(1).map((r) => r.map(sanitizeSheetCell));
   const incomingById = new Map<string, string[]>();
   for (const r of incomingData) {
     if (r[0]) incomingById.set(r[0], r);
   }
 
-  // Merge: keep unrelated rows intact, update matching IDs in place, append new IDs
+  // Merge: keep unrelated rows intact, update matching IDs in place, detect newer Sheet timestamps
   const merged: string[][] = [header];
   const seenIds = new Set<string>();
+  const conflicts: SheetSyncConflict[] = [];
   for (let i = 1; i < existingRows.length; i++) {
     const oldRow = existingRows[i]!;
     const oldId = oldRow[0] || '';
     if (oldId && incomingById.has(oldId)) {
-      merged.push(incomingById.get(oldId)!);
+      const nextRow = incomingById.get(oldId)!;
+      if (updatedIdx >= 0) {
+        const sheetTsRaw = String(oldRow[updatedIdx] || '').trim();
+        const dbTsRaw = String(nextRow[updatedIdx] || '').trim();
+        const sheetTs = sheetTsRaw ? Date.parse(sheetTsRaw) : NaN;
+        const dbTs = dbTsRaw ? Date.parse(dbTsRaw) : NaN;
+        if (Number.isFinite(sheetTs) && Number.isFinite(dbTs) && sheetTs > dbTs) {
+          conflicts.push({ tab: tabName, id: oldId, sheetUpdatedAt: sheetTsRaw, dbUpdatedAt: dbTsRaw });
+        }
+      }
+      merged.push(nextRow);
       seenIds.add(oldId);
     } else if (oldRow.some((cell) => cell !== '')) {
       merged.push(oldRow);
@@ -393,7 +442,7 @@ async function syncTabUpsert(
 
   const writeRange = encodeURIComponent(`'${tabName}'!A1`);
   const putRes = await googleSheetsFetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${writeRange}?valueInputOption=USER_ENTERED`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${writeRange}?valueInputOption=RAW`,
     accessToken,
     {
       method: 'PUT',
@@ -404,7 +453,7 @@ async function syncTabUpsert(
     const body = await putRes.text();
     throw new Error(`Failed writing tab "${tabName}" (${putRes.status}): ${body.slice(0, 180)}`);
   }
-  return incomingData.length;
+  return { count: incomingData.length, conflicts };
 }
 
 export function registerOsRoutes(app: Express): void {
@@ -478,8 +527,51 @@ export function registerOsRoutes(app: Express): void {
     res.status(201).json({ customer });
   });
 
-  app.post('/api/customers/from-lead/:leadId', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/customers/from-lead/:leadId', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const leadId = txt(req.params.leadId, 80);
+    if (isSupabaseConfigured() && req.user) {
+      try {
+        const [leads, customers] = await Promise.all([sbListLeads(), sbListCustomers()]);
+        const lead = leads.find((l) => l.id === leadId);
+        if (!lead) {
+          res.status(404).json({ error: 'Lead not found.' });
+          return;
+        }
+        const existing = customers.find((c) => c.leadId === lead.id);
+        if (existing) {
+          res.json({ customer: existing, alreadyConverted: true });
+          return;
+        }
+        const customer = await sbCreateCustomer(
+          {
+            leadId: lead.id,
+            companyName: lead.companyName,
+            contactName: lead.contactName,
+            phone: lead.phone,
+            email: lead.email,
+            location: lead.location,
+            industry: lead.industry,
+            taxId: '',
+            notes: lead.notes,
+          },
+          req.user
+        );
+        await sbUpdateLead(lead.id, { stage: 'won' }, req.user);
+        await sbAppendAudit({
+          actorId: req.user.id,
+          actorRole: req.user.role,
+          action: 'lead_converted_to_customer',
+          entityType: 'customer',
+          entityId: customer.id,
+          details: `Converted lead ${lead.companyName} (${lead.id}) to customer`,
+        });
+        res.status(201).json({ customer });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
     const state = loadStore();
     const lead = state.leads.find((l) => l.id === leadId);
     if (!lead) {
@@ -832,57 +924,68 @@ export function registerOsRoutes(app: Express): void {
     res.status(201).json({ expense });
   });
 
-  app.get('/api/finance/pnl', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
-    const s = loadStore();
-    const confirmedOrders = s.orders.filter(
-      (o) => o.status === 'paid' || o.status === 'dispatched' || o.status === 'delivered'
-    );
-    const confirmedRevenueUgx = confirmedOrders.reduce(
-      (sum, o) => sum + o.quantity * o.unitPriceUgx + (o.deliveryFeeUgx || 0),
-      0
-    );
-    const collectedPaymentsUgx = s.orders
-      .filter((o) => o.status !== 'cancelled')
-      .reduce((sum, o) => sum + (o.amountPaidUgx || 0), 0);
-    const activeOrdersTotal = s.orders
-      .filter((o) => o.status !== 'cancelled' && o.status !== 'quote')
-      .reduce((sum, o) => sum + o.quantity * o.unitPriceUgx + (o.deliveryFeeUgx || 0), 0);
+  app.get('/api/finance/pnl', requireAuth, requireAdmin, async (_req: AuthenticatedRequest, res: Response) => {
+    try {
+      const useSb = isSupabaseConfigured();
+      const s = useSb ? null : loadStore();
+      const [orders, products, expenses, warrantyClaims] = useSb
+        ? await Promise.all([
+            sbListOrders(),
+            sbListProducts(),
+            sbListExpenses(),
+            sbListWarrantyClaims(),
+          ])
+        : [s!.orders, s!.products, s!.expenses, s!.warrantyClaims];
 
-    const productById = new Map(s.products.map((p) => [p.id, p]));
-    const estimatedCogsUgx = confirmedOrders.reduce((sum, o) => {
-      const prod = o.productId ? productById.get(o.productId) : undefined;
-      if (!prod) return sum;
-      return sum + o.quantity * (prod.supplierCostUgx + prod.deliveryCostUgx);
-    }, 0);
+      const confirmedOrders = orders.filter(
+        (o) => o.status === 'paid' || o.status === 'dispatched' || o.status === 'delivered'
+      );
+      const confirmedRevenueUgx = confirmedOrders.reduce((sum, o) => sum + orderTotalUgx(o), 0);
+      const collectedPaymentsUgx = orders
+        .filter((o) => o.status !== 'cancelled')
+        .reduce((sum, o) => sum + (o.amountPaidUgx || 0), 0);
+      const activeOrdersTotal = orders
+        .filter((o) => o.status !== 'cancelled' && o.status !== 'quote')
+        .reduce((sum, o) => sum + orderTotalUgx(o), 0);
 
-    const totalExpensesUgx = s.expenses.reduce((sum, e) => sum + e.amountUgx, 0);
-    const grossProfitUgx = confirmedRevenueUgx - estimatedCogsUgx;
-    const grossMarginPct =
-      confirmedRevenueUgx > 0 ? Math.round((grossProfitUgx / confirmedRevenueUgx) * 1000) / 10 : 0;
+      const productById = new Map(products.map((p) => [p.id, p]));
+      const estimatedCogsUgx = confirmedOrders.reduce((sum, o) => {
+        const prod = o.productId ? productById.get(o.productId) : undefined;
+        if (!prod) return sum;
+        return sum + o.quantity * (prod.supplierCostUgx + prod.deliveryCostUgx);
+      }, 0);
 
-    const byCat = new Map<ExpenseCategory, number>();
-    for (const e of s.expenses) {
-      byCat.set(e.category, (byCat.get(e.category) || 0) + e.amountUgx);
+      const totalExpensesUgx = expenses.reduce((sum, e) => sum + e.amountUgx, 0);
+      const grossProfitUgx = confirmedRevenueUgx - estimatedCogsUgx;
+      const grossMarginPct =
+        confirmedRevenueUgx > 0 ? Math.round((grossProfitUgx / confirmedRevenueUgx) * 1000) / 10 : 0;
+
+      const byCat = new Map<ExpenseCategory, number>();
+      for (const e of expenses) {
+        byCat.set(e.category, (byCat.get(e.category) || 0) + e.amountUgx);
+      }
+
+      const summary: FinancePnlSummary = {
+        confirmedRevenueUgx,
+        collectedPaymentsUgx,
+        outstandingReceivablesUgx: Math.max(0, activeOrdersTotal - collectedPaymentsUgx),
+        estimatedCogsUgx,
+        totalExpensesUgx,
+        grossProfitUgx,
+        grossMarginPct,
+        netOperatingProfitUgx: grossProfitUgx - totalExpensesUgx,
+        expensesByCategory: Array.from(byCat.entries()).map(([category, amountUgx]) => ({
+          category,
+          amountUgx,
+        })),
+        openWarrantyCount: warrantyClaims.filter(
+          (w) => w.status !== 'resolved' && w.status !== 'closed'
+        ).length,
+      };
+      res.json(summary);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
     }
-
-    const summary: FinancePnlSummary = {
-      confirmedRevenueUgx,
-      collectedPaymentsUgx,
-      outstandingReceivablesUgx: Math.max(0, activeOrdersTotal - collectedPaymentsUgx),
-      estimatedCogsUgx,
-      totalExpensesUgx,
-      grossProfitUgx,
-      grossMarginPct,
-      netOperatingProfitUgx: grossProfitUgx - totalExpensesUgx,
-      expensesByCategory: Array.from(byCat.entries()).map(([category, amountUgx]) => ({
-        category,
-        amountUgx,
-      })),
-      openWarrantyCount: s.warrantyClaims.filter(
-        (w) => w.status !== 'resolved' && w.status !== 'closed'
-      ).length,
-    };
-    res.json(summary);
   });
 
   // --- WARRANTY, COMPLAINTS & AFTER-SALES ---
@@ -1026,38 +1129,53 @@ export function registerOsRoutes(app: Express): void {
   });
 
   // --- END-TO-END TRACEABILITY ---
-  app.get('/api/trace/:entityId', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/trace/:entityId', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = txt(req.params.entityId, 80);
-    const s = loadStore();
-    const lead = s.leads.find((l) => l.id === id) || null;
-    const customer =
-      s.customers.find((c) => c.id === id || (lead && c.leadId === lead.id)) || null;
-    const resolvedLead =
-      lead || (customer?.leadId ? s.leads.find((l) => l.id === customer.leadId) || null : null);
-    const orders = s.orders.filter(
-      (o) =>
-        o.id === id ||
-        (resolvedLead && o.leadId === resolvedLead.id) ||
-        (customer && o.customerName.toLowerCase() === customer.companyName.toLowerCase())
-    );
-    const orderIds = new Set(orders.map((o) => o.id));
-    const expenses = s.expenses.filter((e) => e.orderId && orderIds.has(e.orderId));
-    const warrantyClaims = s.warrantyClaims.filter(
-      (w) =>
-        (w.orderId && orderIds.has(w.orderId)) ||
-        (customer && w.customerId === customer.id)
-    );
-    const report: TraceabilityReport = {
-      lead: resolvedLead,
-      customer,
-      orders,
-      expenses,
-      warrantyClaims,
-    };
-    res.json(report);
+    try {
+      const useSb = isSupabaseConfigured();
+      const s = useSb ? null : loadStore();
+      const [leads, customers, allOrders, allExpenses, allWarranty] = useSb
+        ? await Promise.all([
+            sbListLeads(),
+            sbListCustomers(),
+            sbListOrders(),
+            sbListExpenses(),
+            sbListWarrantyClaims(),
+          ])
+        : [s!.leads, s!.customers, s!.orders, s!.expenses, s!.warrantyClaims];
+
+      const lead = leads.find((l) => l.id === id) || null;
+      const customer =
+        customers.find((c) => c.id === id || (lead && c.leadId === lead.id)) || null;
+      const resolvedLead =
+        lead || (customer?.leadId ? leads.find((l) => l.id === customer.leadId) || null : null);
+      const orders = allOrders.filter(
+        (o) =>
+          o.id === id ||
+          (resolvedLead && o.leadId === resolvedLead.id) ||
+          (customer && o.customerName.toLowerCase() === customer.companyName.toLowerCase())
+      );
+      const orderIds = new Set(orders.map((o) => o.id));
+      const expenses = allExpenses.filter((e) => e.orderId && orderIds.has(e.orderId));
+      const warrantyClaims = allWarranty.filter(
+        (w) =>
+          (w.orderId && orderIds.has(w.orderId)) ||
+          (customer && w.customerId === customer.id)
+      );
+      const report: TraceabilityReport = {
+        lead: resolvedLead,
+        customer,
+        orders,
+        expenses,
+        warrantyClaims,
+      };
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+    }
   });
 
-  // --- SECURITY POLICY & REAL TOTP MFA ---
+  // --- SECURITY POLICY ---
   app.get('/api/security/policy', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
     if (isSupabaseConfigured()) {
       try {
@@ -1071,11 +1189,8 @@ export function registerOsRoutes(app: Express): void {
     res.json({ policy: loadStore().securityPolicy });
   });
 
-  app.patch('/api/security/policy', requireAuth, requireSuperAdmin, async (req: AuthenticatedRequest, res: Response) => {
-    const patch: Partial<{ requireMfaForSuperAdmin: boolean; sessionTimeoutMinutes: number }> = {};
-    if (req.body?.requireMfaForSuperAdmin !== undefined) {
-      patch.requireMfaForSuperAdmin = Boolean(req.body.requireMfaForSuperAdmin);
-    }
+  app.patch('/api/security/policy', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const patch: Partial<{ sessionTimeoutMinutes: number }> = {};
     if (req.body?.sessionTimeoutMinutes !== undefined) {
       patch.sessionTimeoutMinutes = Math.max(15, Math.min(60 * 24 * 30, num(req.body.sessionTimeoutMinutes) || 60 * 24 * 7));
     }
@@ -1090,9 +1205,6 @@ export function registerOsRoutes(app: Express): void {
       }
     }
     const state = loadStore();
-    if (patch.requireMfaForSuperAdmin !== undefined) {
-      state.securityPolicy.requireMfaForSuperAdmin = patch.requireMfaForSuperAdmin;
-    }
     if (patch.sessionTimeoutMinutes !== undefined) {
       state.securityPolicy.sessionTimeoutMinutes = patch.sessionTimeoutMinutes;
     }
@@ -1104,184 +1216,63 @@ export function registerOsRoutes(app: Express): void {
       action: 'security_policy_updated',
       entityType: 'security',
       entityId: 'policy',
-      details: `Updated security policy (requireMfaForSuperAdmin=${state.securityPolicy.requireMfaForSuperAdmin})`,
+      details: `Updated session timeout policy (${state.securityPolicy.sessionTimeoutMinutes} minutes)`,
     });
     saveStore(state);
     res.json({ policy: state.securityPolicy });
   });
 
-  app.get('/api/auth/mfa/status', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const s = loadStore();
-    const user = s.users.find((u) => u.id === req.user!.id);
-    res.json({
-      enabled: Boolean(user?.mfaEnabled),
-      requiredForSuperAdmin: s.securityPolicy.requireMfaForSuperAdmin,
-      verifiedAt: user?.mfaVerifiedAt || null,
-      recoveryCodesRemaining: user?.mfaRecoveryHashes?.length || 0,
-      localAccount: Boolean(user),
-    });
-  });
-
-  app.post('/api/auth/mfa/enroll', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const state = loadStore();
-    const user = state.users.find((u) => u.id === req.user!.id);
-    if (!user) {
-      res.status(400).json({
-        error: 'MFA enrollment requires a stored workspace account (or configure TOTP directly in Supabase Auth for env/Supabase logins).',
-      });
-      return;
-    }
-    const secret = generateTotpSecret();
-    user.mfaPendingSecret = encryptMfaSecret(secret);
-    saveStore(state);
-    res.json({
-      secret,
-      otpauthUri: buildOtpAuthUri(secret, user.email, 'Gavalter AI'),
-    });
-  });
-
-  app.post('/api/auth/mfa/verify-enroll', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const code = txt(req.body?.code, 16);
-    const state = loadStore();
-    const user = state.users.find((u) => u.id === req.user!.id);
-    const pendingPlain = decryptMfaSecret(user?.mfaPendingSecret);
-    if (!user || !pendingPlain) {
-      res.status(400).json({ error: 'No pending MFA enrollment found. Start enrollment first.' });
-      return;
-    }
-    if (!verifyTotpToken(pendingPlain, code)) {
-      res.status(400).json({ error: 'Invalid 6-digit authenticator code. Check device time and try again.' });
-      return;
-    }
-    const recoveryCodes = generateRecoveryCodes(8);
-    user.mfaSecret = encryptMfaSecret(pendingPlain);
-    user.mfaPendingSecret = undefined;
-    user.mfaEnabled = true;
-    user.mfaVerifiedAt = new Date().toISOString();
-    user.mfaRecoveryHashes = recoveryCodes.map(hashRecoveryCode);
-    appendAudit(state, {
-      actorId: user.id,
-      actorName: user.name,
-      actorRole: user.role,
-      action: 'mfa_enabled',
-      entityType: 'security',
-      entityId: user.id,
-      details: `Enabled encrypted TOTP authenticator 2FA for ${user.email}`,
-    });
-    saveStore(state);
-    res.json({ enabled: true, recoveryCodes });
-  });
-
-  app.post('/api/auth/mfa/challenge', (req, res: Response) => {
-    const pendingToken = txt(req.body?.mfaToken, 1024);
-    const code = txt(req.body?.code, 32);
-    const pendingUser = verifyMfaPendingToken(pendingToken);
-    if (!pendingUser) {
-      res.status(401).json({ error: 'MFA challenge expired. Please sign in again.' });
-      return;
-    }
-    const state = loadStore();
-    const user = state.users.find((u) => u.id === pendingUser.id);
-    const secretPlain = decryptMfaSecret(user?.mfaSecret);
-    if (!user || !user.mfaEnabled || !secretPlain) {
-      res.status(401).json({ error: 'Account MFA state invalid.' });
-      return;
-    }
-
-    let ok = verifyTotpToken(secretPlain, code);
-    let usedRecovery = false;
-    if (!ok && Array.isArray(user.mfaRecoveryHashes)) {
-      const candidateHash = hashRecoveryCode(code);
-      const idx = user.mfaRecoveryHashes.findIndex((h) => timingSafeEqualString(h, candidateHash));
-      if (idx !== -1) {
-        user.mfaRecoveryHashes.splice(idx, 1);
-        ok = true;
-        usedRecovery = true;
-      }
-    }
-    if (!ok) {
-      res.status(401).json({ error: 'Incorrect authenticator or recovery code.' });
-      return;
-    }
-    user.mfaVerifiedAt = new Date().toISOString();
-    const publicUser = toPublicUser(user);
-    const token = signToken(publicUser, state.securityPolicy?.sessionTimeoutMinutes || 60 * 24 * 7);
-    appendAudit(state, {
-      actorId: user.id,
-      actorName: user.name,
-      actorRole: user.role,
-      action: usedRecovery ? 'login_mfa_recovery' : 'login_mfa_verified',
-      entityType: 'session',
-      entityId: user.id,
-      details: usedRecovery
-        ? `Signed in with single-use recovery code (${user.mfaRecoveryHashes?.length || 0} left)`
-        : 'Signed in with TOTP authenticator verification',
-    });
-    saveStore(state);
-    res.json({ token, user: publicUser });
-  });
-
-  app.post('/api/auth/mfa/disable', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const code = txt(req.body?.code, 32);
-    const state = loadStore();
-    const user = state.users.find((u) => u.id === req.user!.id);
-    const secretPlain = decryptMfaSecret(user?.mfaSecret);
-    if (!user || !user.mfaEnabled || !secretPlain) {
-      res.status(400).json({ error: 'MFA is not enabled on this account.' });
-      return;
-    }
-    if (user.role === 'super_admin' && state.securityPolicy.requireMfaForSuperAdmin) {
-      res.status(403).json({
-        error: 'Mandatory MFA policy is active for Super Admin accounts. Update policy first if changing devices.',
-      });
-      return;
-    }
-    if (!verifyTotpToken(secretPlain, code)) {
-      res.status(400).json({ error: 'Enter your current 6-digit code to disable MFA.' });
-      return;
-    }
-    user.mfaEnabled = false;
-    user.mfaSecret = undefined;
-    user.mfaRecoveryHashes = [];
-    appendAudit(state, {
-      actorId: user.id,
-      actorName: user.name,
-      actorRole: user.role,
-      action: 'mfa_disabled',
-      entityType: 'security',
-      entityId: user.id,
-      details: `Disabled TOTP MFA for ${user.email}`,
-    });
-    saveStore(state);
-    res.json({ enabled: false });
-  });
-
-  // --- ADMIN BACKUP EXPORT (Sanitized: zero password hashes, MFA secrets, or recovery hashes) ---
+  // --- ADMIN BACKUP EXPORT (Sanitized: zero password hashes or secrets) ---
   app.get('/api/backup/export', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (isSupabaseConfigured()) {
-        const [customers, suppliers, supplierQuotes, expenses, warrantyClaims, securityPolicy, sheetSync] =
-          await Promise.all([
-            sbListCustomers(),
-            sbListSuppliers(),
-            sbListSupplierQuotes(),
-            sbListExpenses(),
-            sbListWarrantyClaims(),
-            sbGetSecurityPolicy(),
-            sbGetSheetSyncConfig(),
-          ]);
+        const [
+          leads,
+          customers,
+          suppliers,
+          supplierQuotes,
+          products,
+          orders,
+          expenses,
+          warrantyClaims,
+          approvals,
+          settings,
+          securityPolicy,
+          sheetSync,
+          auditLog,
+        ] = await Promise.all([
+          sbListLeads(),
+          sbListCustomers(),
+          sbListSuppliers(),
+          sbListSupplierQuotes(),
+          sbListProducts(),
+          sbListOrders(),
+          sbListExpenses(),
+          sbListWarrantyClaims(),
+          sbListApprovals(),
+          sbGetSettings(),
+          sbGetSecurityPolicy(),
+          sbGetSheetSyncConfig(),
+          sbListAuditLog(200),
+        ]);
         res.setHeader('Content-Disposition', `attachment; filename="gavalter-os-backup-${new Date().toISOString().slice(0, 10)}.json"`);
         res.json({
           exportedAt: new Date().toISOString(),
           exportedBy: req.user?.email,
           storage: 'supabase',
+          leads,
           customers,
           suppliers,
           supplierQuotes,
+          products,
+          orders,
           expenses,
           warrantyClaims,
+          approvals,
+          settings,
           securityPolicy,
           sheetSync,
+          auditLog,
         });
         return;
       }
@@ -1330,37 +1321,48 @@ export function registerOsRoutes(app: Express): void {
   });
 
   app.patch('/api/integrations/sheets/config', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
-    const state = loadStore();
+    const useSb = isSupabaseConfigured();
+    const state = useSb ? null : loadStore();
+    const cfg = useSb ? await sbGetSheetSyncConfig() : state!.sheetSync;
     if (req.body?.spreadsheetId !== undefined) {
       const id = txt(req.body.spreadsheetId, 120);
       if (id && !isValidSpreadsheetId(id)) {
         res.status(400).json({ error: 'Invalid Google Spreadsheet ID format.' });
         return;
       }
-      state.sheetSync.spreadsheetId = id;
-      state.sheetSync.spreadsheetUrl = id ? `https://docs.google.com/spreadsheets/d/${id}/edit` : '';
-      state.sheetSync.lastTestOk = false;
+      cfg.spreadsheetId = id;
+      cfg.spreadsheetUrl = id ? `https://docs.google.com/spreadsheets/d/${id}/edit` : '';
+      cfg.lastTestOk = false;
     }
     if (req.body?.spreadsheetTitle !== undefined) {
-      state.sheetSync.spreadsheetTitle = txt(req.body.spreadsheetTitle, 120) || 'GAVALTER AI Master Sync';
+      cfg.spreadsheetTitle = txt(req.body.spreadsheetTitle, 120) || 'GAVALTER AI Master Sync';
     }
     if (req.body?.autoSyncEnabled !== undefined) {
-      state.sheetSync.autoSyncEnabled = Boolean(req.body.autoSyncEnabled);
+      cfg.autoSyncEnabled = Boolean(req.body.autoSyncEnabled);
     }
-    appendAudit(state, {
-      actorId: req.user!.id,
-      actorName: req.user!.name,
-      actorRole: req.user!.role,
-      action: 'sheets_config_updated',
-      entityType: 'integration',
-      entityId: 'google_sheets',
-      details: `Updated Google Sheets config (autoSync=${state.sheetSync.autoSyncEnabled})`,
-    });
-    saveStore(state);
-    if (isSupabaseConfigured()) {
-      await sbSaveSheetSyncConfig(state.sheetSync).catch(() => undefined);
+    if (useSb) {
+      await sbSaveSheetSyncConfig(cfg);
+      await sbAppendAudit({
+        actorId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'sheets_config_updated',
+        entityType: 'integration',
+        entityId: 'google_sheets',
+        details: `Updated Google Sheets config (autoSync=${cfg.autoSyncEnabled})`,
+      }).catch(() => undefined);
+    } else {
+      appendAudit(state!, {
+        actorId: req.user!.id,
+        actorName: req.user!.name,
+        actorRole: req.user!.role,
+        action: 'sheets_config_updated',
+        entityType: 'integration',
+        entityId: 'google_sheets',
+        details: `Updated Google Sheets config (autoSync=${cfg.autoSyncEnabled})`,
+      });
+      saveStore(state!);
     }
-    res.json({ config: state.sheetSync });
+    res.json({ config: cfg });
   });
 
   app.post('/api/integrations/sheets/create', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
@@ -1392,23 +1394,37 @@ export function registerOsRoutes(app: Express): void {
         return;
       }
       const created = (await createRes.json()) as { spreadsheetId: string; spreadsheetUrl: string };
-      const state = loadStore();
-      state.sheetSync.spreadsheetId = created.spreadsheetId;
-      state.sheetSync.spreadsheetTitle = title;
-      state.sheetSync.spreadsheetUrl =
+      const useSb = isSupabaseConfigured();
+      const state = useSb ? null : loadStore();
+      const cfg = useSb ? await sbGetSheetSyncConfig() : state!.sheetSync;
+      cfg.spreadsheetId = created.spreadsheetId;
+      cfg.spreadsheetTitle = title;
+      cfg.spreadsheetUrl =
         created.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${created.spreadsheetId}/edit`;
-      state.sheetSync.lastTestOk = false;
-      appendAudit(state, {
-        actorId: req.user!.id,
-        actorName: req.user!.name,
-        actorRole: req.user!.role,
-        action: 'sheets_spreadsheet_created',
-        entityType: 'integration',
-        entityId: created.spreadsheetId,
-        details: `Created Google Sheet "${title}" with ${SHEET_TABS.length} tabs`,
-      });
-      saveStore(state);
-      res.status(201).json({ config: state.sheetSync });
+      cfg.lastTestOk = false;
+      if (useSb) {
+        await sbSaveSheetSyncConfig(cfg);
+        await sbAppendAudit({
+          actorId: req.user!.id,
+          actorRole: req.user!.role,
+          action: 'sheets_spreadsheet_created',
+          entityType: 'integration',
+          entityId: created.spreadsheetId,
+          details: `Created Google Sheet "${title}" with ${SHEET_TABS.length} tabs`,
+        }).catch(() => undefined);
+      } else {
+        appendAudit(state!, {
+          actorId: req.user!.id,
+          actorName: req.user!.name,
+          actorRole: req.user!.role,
+          action: 'sheets_spreadsheet_created',
+          entityType: 'integration',
+          entityId: created.spreadsheetId,
+          details: `Created Google Sheet "${title}" with ${SHEET_TABS.length} tabs`,
+        });
+        saveStore(state!);
+      }
+      res.status(201).json({ config: cfg });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to create spreadsheet.' });
     }
@@ -1420,8 +1436,10 @@ export function registerOsRoutes(app: Express): void {
       res.status(401).json({ error: 'Sign in with Google first to test Google Sheets access.' });
       return;
     }
-    const state = loadStore();
-    const spreadsheetId = txt(req.body?.spreadsheetId, 120) || state.sheetSync.spreadsheetId;
+    const useSb = isSupabaseConfigured();
+    const state = useSb ? null : loadStore();
+    const cfg = useSb ? await sbGetSheetSyncConfig() : state!.sheetSync;
+    const spreadsheetId = txt(req.body?.spreadsheetId, 120) || cfg.spreadsheetId;
     if (!isValidSpreadsheetId(spreadsheetId)) {
       res.status(400).json({ error: 'Create or enter a valid Google Spreadsheet ID first.' });
       return;
@@ -1443,7 +1461,7 @@ export function registerOsRoutes(app: Express): void {
       };
       const existingTabs = (meta.sheets || []).map((s) => s.properties?.title || '').filter(Boolean);
 
-      // 2. Non-destructive write/read test on Sales reports tab cell A1 (header)
+      // 2. Non-destructive read test on Sales reports tab cell A1
       const firstTab = existingTabs.includes('Sales reports') ? 'Sales reports' : existingTabs[0];
       if (!firstTab) throw new Error('Spreadsheet contains no visible sheets.');
       const testRange = encodeURIComponent(`'${firstTab}'!A1`);
@@ -1455,47 +1473,73 @@ export function registerOsRoutes(app: Express): void {
         throw new Error(`Cell read failed (${readBackRes.status}).`);
       }
 
-      state.sheetSync.lastTestAt = new Date().toISOString();
-      state.sheetSync.lastTestOk = true;
-      state.sheetSync.lastError = '';
-      if (meta.properties?.title) state.sheetSync.spreadsheetTitle = meta.properties.title;
-      state.sheetSync.history.unshift({
+      const durationMs = Date.now() - started;
+      cfg.lastTestAt = new Date().toISOString();
+      cfg.lastTestOk = true;
+      cfg.lastError = '';
+      if (meta.properties?.title) cfg.spreadsheetTitle = meta.properties.title;
+      cfg.history.unshift({
         id: crypto.randomUUID(),
         spreadsheetId,
         status: 'test_ok',
         syncedBy: req.user!.name,
         tabCounts: { tabsFound: existingTabs.length },
         errorMessage: '',
-        durationMs: Date.now() - started,
+        durationMs,
         createdAt: new Date().toISOString(),
       });
-      state.sheetSync.history = state.sheetSync.history.slice(0, 50);
-      saveStore(state);
+      cfg.history = cfg.history.slice(0, 50);
+      if (useSb) {
+        await sbSaveSheetSyncConfig(cfg);
+        await sbAppendSheetSyncLog({
+          spreadsheetId,
+          status: 'test_ok',
+          syncedBy: req.user!.name,
+          tabCounts: { tabsFound: existingTabs.length },
+          errorMessage: '',
+          durationMs,
+        }).catch(() => undefined);
+      } else {
+        saveStore(state!);
+      }
       res.json({
         ok: true,
         title: meta.properties?.title || spreadsheetId,
         tabsFound: existingTabs,
-        latencyMs: Date.now() - started,
-        config: state.sheetSync,
+        latencyMs: durationMs,
+        config: cfg,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google Sheets test failed.';
-      state.sheetSync.lastTestAt = new Date().toISOString();
-      state.sheetSync.lastTestOk = false;
-      state.sheetSync.lastError = msg;
-      state.sheetSync.history.unshift({
+      const durationMs = Date.now() - started;
+      cfg.lastTestAt = new Date().toISOString();
+      cfg.lastTestOk = false;
+      cfg.lastError = msg;
+      cfg.history.unshift({
         id: crypto.randomUUID(),
         spreadsheetId,
         status: 'error',
         syncedBy: req.user!.name,
         tabCounts: {},
         errorMessage: msg,
-        durationMs: Date.now() - started,
+        durationMs,
         createdAt: new Date().toISOString(),
       });
-      state.sheetSync.history = state.sheetSync.history.slice(0, 50);
-      saveStore(state);
-      res.status(502).json({ ok: false, error: msg, config: state.sheetSync });
+      cfg.history = cfg.history.slice(0, 50);
+      if (useSb) {
+        await sbSaveSheetSyncConfig(cfg).catch(() => undefined);
+        await sbAppendSheetSyncLog({
+          spreadsheetId,
+          status: 'error',
+          syncedBy: req.user!.name,
+          tabCounts: {},
+          errorMessage: msg,
+          durationMs,
+        }).catch(() => undefined);
+      } else {
+        saveStore(state!);
+      }
+      res.status(502).json({ ok: false, error: msg, config: cfg });
     }
   });
 
@@ -1505,8 +1549,10 @@ export function registerOsRoutes(app: Express): void {
       res.status(401).json({ error: 'Sign in with Google first to sync to Google Sheets.' });
       return;
     }
-    const state = loadStore();
-    const spreadsheetId = txt(req.body?.spreadsheetId, 120) || state.sheetSync.spreadsheetId;
+    const useSb = isSupabaseConfigured();
+    const state = useSb ? null : loadStore();
+    const cfg = useSb ? await sbGetSheetSyncConfig() : state!.sheetSync;
+    const spreadsheetId = txt(req.body?.spreadsheetId, 120) || cfg.spreadsheetId;
     if (!isValidSpreadsheetId(spreadsheetId)) {
       res.status(400).json({ error: 'Create or configure a valid Google Spreadsheet ID first.' });
       return;
@@ -1542,18 +1588,21 @@ export function registerOsRoutes(app: Express): void {
         }
       }
 
-      const dataByTab = sheetTabData();
+      const dataByTab = await sheetTabData();
       const tabCounts: Record<string, number> = {};
+      const conflicts: SheetSyncConflict[] = [];
       for (const tab of SHEET_TABS) {
-        tabCounts[tab] = await syncTabUpsert(spreadsheetId, tab, dataByTab[tab], googleToken);
+        const result = await syncTabUpsert(spreadsheetId, tab, dataByTab[tab], googleToken);
+        tabCounts[tab] = result.count;
+        conflicts.push(...result.conflicts);
       }
 
       const durationMs = Date.now() - started;
-      state.sheetSync.lastSyncedAt = new Date().toISOString();
-      state.sheetSync.lastTestOk = true;
-      state.sheetSync.lastError = '';
-      state.sheetSync.tabCounts = tabCounts;
-      state.sheetSync.history.unshift({
+      cfg.lastSyncedAt = new Date().toISOString();
+      cfg.lastTestOk = true;
+      cfg.lastError = '';
+      cfg.tabCounts = tabCounts;
+      cfg.history.unshift({
         id: crypto.randomUUID(),
         spreadsheetId,
         status: 'success',
@@ -1563,19 +1612,9 @@ export function registerOsRoutes(app: Express): void {
         durationMs,
         createdAt: new Date().toISOString(),
       });
-      state.sheetSync.history = state.sheetSync.history.slice(0, 50);
-      appendAudit(state, {
-        actorId: req.user!.id,
-        actorName: req.user!.name,
-        actorRole: req.user!.role,
-        action: 'sheets_synced',
-        entityType: 'integration',
-        entityId: spreadsheetId,
-        details: `Synced 11 tabs to Google Sheets in ${durationMs}ms`,
-      });
-      saveStore(state);
-      if (isSupabaseConfigured()) {
-        await sbSaveSheetSyncConfig(state.sheetSync).catch(() => undefined);
+      cfg.history = cfg.history.slice(0, 50);
+      if (useSb) {
+        await sbSaveSheetSyncConfig(cfg);
         await sbAppendSheetSyncLog({
           spreadsheetId,
           status: 'success',
@@ -1584,35 +1623,56 @@ export function registerOsRoutes(app: Express): void {
           errorMessage: '',
           durationMs,
         }).catch(() => undefined);
+        await sbAppendAudit({
+          actorId: req.user!.id,
+          actorRole: req.user!.role,
+          action: 'sheets_synced',
+          entityType: 'integration',
+          entityId: spreadsheetId,
+          details: `Synced 11 tabs to Google Sheets in ${durationMs}ms`,
+        }).catch(() => undefined);
+      } else {
+        appendAudit(state!, {
+          actorId: req.user!.id,
+          actorName: req.user!.name,
+          actorRole: req.user!.role,
+          action: 'sheets_synced',
+          entityType: 'integration',
+          entityId: spreadsheetId,
+          details: `Synced 11 tabs to Google Sheets in ${durationMs}ms`,
+        });
+        saveStore(state!);
       }
-      res.json({ ok: true, tabCounts, durationMs, config: state.sheetSync });
+      res.json({ ok: true, tabCounts, conflicts, durationMs, config: cfg });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google Sheets sync failed.';
-      state.sheetSync.lastError = msg;
-      state.sheetSync.history.unshift({
+      const durationMs = Date.now() - started;
+      cfg.lastError = msg;
+      cfg.history.unshift({
         id: crypto.randomUUID(),
         spreadsheetId,
         status: 'error',
         syncedBy: req.user!.name,
         tabCounts: {},
         errorMessage: msg,
-        durationMs: Date.now() - started,
+        durationMs,
         createdAt: new Date().toISOString(),
       });
-      state.sheetSync.history = state.sheetSync.history.slice(0, 50);
-      saveStore(state);
-      if (isSupabaseConfigured()) {
-        await sbSaveSheetSyncConfig(state.sheetSync).catch(() => undefined);
+      cfg.history = cfg.history.slice(0, 50);
+      if (useSb) {
+        await sbSaveSheetSyncConfig(cfg).catch(() => undefined);
         await sbAppendSheetSyncLog({
           spreadsheetId,
           status: 'error',
           syncedBy: req.user!.name,
           tabCounts: {},
           errorMessage: msg,
-          durationMs: Date.now() - started,
+          durationMs,
         }).catch(() => undefined);
+      } else {
+        saveStore(state!);
       }
-      res.status(502).json({ ok: false, error: msg, config: state.sheetSync });
+      res.status(502).json({ ok: false, error: msg, config: cfg });
     }
   });
 }

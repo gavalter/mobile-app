@@ -25,16 +25,10 @@ export interface StoredUser {
   role: UserRole;
   passwordHash: string;
   passwordSalt: string;
-  mfaEnabled?: boolean;
-  mfaSecret?: string;
-  mfaPendingSecret?: string;
-  mfaVerifiedAt?: string | null;
-  mfaRecoveryHashes?: string[];
   createdAt: string;
 }
 
 export interface SecurityPolicy {
-  requireMfaForSuperAdmin: boolean;
   sessionTimeoutMinutes: number;
   updatedAt: string;
 }
@@ -86,7 +80,6 @@ export function defaultBusinessSettings(): BusinessSettings {
 
 export function defaultSecurityPolicy(): SecurityPolicy {
   return {
-    requireMfaForSuperAdmin: true,
     sessionTimeoutMinutes: 60 * 24 * 7,
     updatedAt: new Date().toISOString(),
   };
@@ -168,8 +161,20 @@ export function loadStore(): StoreState {
       const raw = fs.readFileSync(STORE_FILE, 'utf8');
       const parsed = JSON.parse(raw) as Partial<StoreState>;
       const base = createInitialState();
+      const sanitizeUser = (rawUser: Record<string, unknown>): StoredUser => ({
+        id: String(rawUser.id || ''),
+        name: String(rawUser.name || ''),
+        email: String(rawUser.email || ''),
+        role: (rawUser.role === 'admin' ? 'admin' : 'sales') as UserRole,
+        passwordHash: String(rawUser.passwordHash || ''),
+        passwordSalt: String(rawUser.passwordSalt || ''),
+        createdAt: String(rawUser.createdAt || new Date().toISOString()),
+      });
+      const rawPolicy = parsed.securityPolicy as Partial<SecurityPolicy> | undefined;
       cachedState = {
-        users: Array.isArray(parsed.users) ? parsed.users : [],
+        users: Array.isArray(parsed.users)
+          ? (parsed.users as unknown as Record<string, unknown>[]).map(sanitizeUser)
+          : [],
         leads: Array.isArray(parsed.leads) ? parsed.leads : [],
         customers: Array.isArray(parsed.customers) ? parsed.customers : [],
         suppliers: Array.isArray(parsed.suppliers) ? parsed.suppliers : [],
@@ -180,8 +185,14 @@ export function loadStore(): StoreState {
         warrantyClaims: Array.isArray(parsed.warrantyClaims) ? parsed.warrantyClaims : [],
         approvals: Array.isArray(parsed.approvals) ? parsed.approvals : [],
         settings: parsed.settings ? { ...defaultBusinessSettings(), ...parsed.settings } : base.settings,
-        securityPolicy: parsed.securityPolicy
-          ? { ...defaultSecurityPolicy(), ...parsed.securityPolicy }
+        securityPolicy: rawPolicy
+          ? {
+              sessionTimeoutMinutes:
+                typeof rawPolicy.sessionTimeoutMinutes === 'number' && rawPolicy.sessionTimeoutMinutes >= 15
+                  ? rawPolicy.sessionTimeoutMinutes
+                  : defaultSecurityPolicy().sessionTimeoutMinutes,
+              updatedAt: typeof rawPolicy.updatedAt === 'string' ? rawPolicy.updatedAt : new Date().toISOString(),
+            }
           : base.securityPolicy,
         sheetSync: parsed.sheetSync
           ? { ...defaultGoogleSheetsConfig(), ...parsed.sheetSync }

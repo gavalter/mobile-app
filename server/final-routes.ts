@@ -10,7 +10,6 @@ import {
 import {
   hashPassword,
   isAdminRole,
-  isSuperAdminRole,
   requireAdmin,
   requireAuth,
   type AuthenticatedRequest,
@@ -24,6 +23,7 @@ import {
   sbUpdateProduct,
 } from './supabase.ts';
 import {
+  orderTotalUgx,
   sbCreateApproval,
   sbCreateOrder,
   sbCreateProduct,
@@ -817,16 +817,13 @@ export function registerFinalPhaseRoutes(app: Express): void {
       const confirmedOrders = orders.filter(
         (o) => o.status === 'paid' || o.status === 'dispatched' || o.status === 'delivered'
       );
-      const confirmedRevenueUgx = confirmedOrders.reduce(
-        (sum, o) => sum + o.quantity * o.unitPriceUgx + (o.deliveryFeeUgx || 0),
-        0
-      );
+      const confirmedRevenueUgx = confirmedOrders.reduce((sum, o) => sum + orderTotalUgx(o), 0);
       const totalCollectedUgx = orders
         .filter((o) => o.status !== 'cancelled')
         .reduce((sum, o) => sum + (o.amountPaidUgx || 0), 0);
       const activeOrdersTotal = orders
         .filter((o) => o.status !== 'cancelled' && o.status !== 'quote')
-        .reduce((sum, o) => sum + o.quantity * o.unitPriceUgx + (o.deliveryFeeUgx || 0), 0);
+        .reduce((sum, o) => sum + orderTotalUgx(o), 0);
 
       const stages: LeadStage[] = ['new', 'contacted', 'qualified', 'quoted', 'won', 'lost'];
       const stageCounts = stages.map((stage) => {
@@ -854,7 +851,7 @@ export function registerFinalPhaseRoutes(app: Express): void {
           status,
           label: ORDER_STATUS_LABELS[status],
           count: list.length,
-          totalUgx: list.reduce((sum, o) => sum + o.quantity * o.unitPriceUgx + (o.deliveryFeeUgx || 0), 0),
+          totalUgx: list.reduce((sum, o) => sum + orderTotalUgx(o), 0),
         };
       });
 
@@ -935,13 +932,7 @@ export function registerFinalPhaseRoutes(app: Express): void {
     const name = txt(req.body?.name, 80);
     const email = normalizeEmail(txt(req.body?.email, 120));
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const requestedRole: UserRole =
-      req.body?.role === 'super_admin' ? 'super_admin' : req.body?.role === 'admin' ? 'admin' : 'sales';
-    if (requestedRole === 'super_admin' && !isSuperAdminRole(req.user?.role)) {
-      res.status(403).json({ error: 'Only a Super Admin can create another Super Admin account.' });
-      return;
-    }
-    const role: UserRole = requestedRole;
+    const role: UserRole = req.body?.role === 'admin' ? 'admin' : 'sales';
 
     if (name.length < 2 || !email.includes('@') || password.length < 8) {
       res.status(400).json({ error: 'Provide full name, valid email, and password (min 8 characters).' });
@@ -992,12 +983,7 @@ export function registerFinalPhaseRoutes(app: Express): void {
 
   app.patch('/api/team/:id/role', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const id = txt(req.params.id, 80);
-    const role: UserRole =
-      req.body?.role === 'super_admin' ? 'super_admin' : req.body?.role === 'admin' ? 'admin' : 'sales';
-    if (role === 'super_admin' && !isSuperAdminRole(req.user?.role)) {
-      res.status(403).json({ error: 'Only a Super Admin can promote an account to Super Admin.' });
-      return;
-    }
+    const role: UserRole = req.body?.role === 'admin' ? 'admin' : 'sales';
     if (id === req.user?.id && !isAdminRole(role)) {
       res.status(400).json({ error: 'You cannot demote your own active Admin session.' });
       return;

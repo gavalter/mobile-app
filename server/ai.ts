@@ -145,7 +145,7 @@ function getLocalAuthorizedSnapshot(user: AuthUser): AuthorizedWorkspaceSnapshot
     `warranty_claims (${state.warrantyClaims.length} records, local workspace)`,
   ];
 
-  const isPrivileged = user.role === 'admin' || user.role === 'super_admin';
+  const isPrivileged = user.role === 'admin';
   if (isPrivileged) {
     sourcesUsed.push(`expenses (${state.expenses.length} records, UGX ${state.expenses.reduce((s, e) => s + e.amountUgx, 0).toLocaleString()})`);
   }

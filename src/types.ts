@@ -1,4 +1,4 @@
-export type UserRole = 'super_admin' | 'admin' | 'sales';
+export type UserRole = 'admin' | 'sales';
 
 export type PermissionKey =
   | 'leads:write'
@@ -30,7 +30,6 @@ export interface AuthUser {
   name: string;
   email: string;
   role: UserRole;
-  mfaEnabled?: boolean;
   createdAt: string;
 }
 
@@ -336,6 +335,7 @@ export interface Order {
   id: string;
   orderNumber: string;
   leadId: string | null;
+  customerId?: string | null;
   customerName: string;
   customerPhone: string;
   customerEmail: string;
@@ -356,6 +356,15 @@ export interface Order {
   createdBy: string;
   createdAt: string;
   updatedAt: string;
+  // Optional read-only fields from the shared GAVALTER website storefront (public.orders)
+  orderReference?: string;
+  selarReference?: string;
+  selarTransactionId?: string;
+  paymentStatus?: string;
+  shippingAddress?: string;
+  shippingInfo?: string | Record<string, unknown> | null;
+  shippingCost?: number;
+  totalAmount?: number;
 }
 
 // --- Final Phase: Human-in-the-loop Approval Queue ---
@@ -575,14 +584,6 @@ export interface TraceabilityReport {
   orders: Order[];
   expenses: Expense[];
   warrantyClaims: WarrantyClaim[];
-}
-
-// --- Security & MFA ---
-export interface MfaStatus {
-  enabled: boolean;
-  requiredForSuperAdmin: boolean;
-  verifiedAt: string | null;
-  recoveryCodesRemaining: number;
 }
 
 // --- Google Sheets Auto-Sync ---

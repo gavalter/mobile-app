@@ -32,13 +32,50 @@ function getAdminClient(): SupabaseClient {
   );
 }
 
+export function orderTotalUgx(order: Pick<Order, 'quantity' | 'unitPriceUgx' | 'deliveryFeeUgx' | 'totalAmount'>): number {
+  const computed = (order.quantity || 0) * (order.unitPriceUgx || 0) + (order.deliveryFeeUgx || 0);
+  if (computed > 0) return computed;
+  return order.totalAmount !== undefined && Number.isFinite(order.totalAmount) ? Math.max(0, order.totalAmount) : 0;
+}
+
 function mapOrder(row: Record<string, unknown>, actorNames: Map<string, string>): Order {
   const createdById = typeof row.created_by === 'string' ? row.created_by : '';
   const approvedById = typeof row.approved_by === 'string' ? row.approved_by : '';
+  const orderReference = typeof row.order_reference === 'string' ? row.order_reference : undefined;
+  const selarReference = typeof row.selar_reference === 'string' ? row.selar_reference : undefined;
+  const selarTransactionId = typeof row.selar_transaction_id === 'string' ? row.selar_transaction_id : undefined;
+  const paymentStatus = typeof row.payment_status === 'string' ? row.payment_status : undefined;
+  const shippingAddress = typeof row.shipping_address === 'string' ? row.shipping_address : undefined;
+  const shippingInfo =
+    typeof row.shipping_info === 'string' ||
+    (row.shipping_info && typeof row.shipping_info === 'object' && !Array.isArray(row.shipping_info))
+      ? (row.shipping_info as string | Record<string, unknown>)
+      : row.shipping_info === null
+        ? null
+        : undefined;
+  const shippingCost =
+    row.shipping_cost !== undefined && row.shipping_cost !== null
+      ? Math.max(0, Number(row.shipping_cost) || 0)
+      : undefined;
+  const rawTotal = row.total_amount ?? row.total;
+  const totalAmount =
+    rawTotal !== undefined && rawTotal !== null
+      ? Math.max(0, Number(rawTotal) || 0)
+      : undefined;
+  const derivedStatus: OrderStatus =
+    (row.status as OrderStatus) ||
+    (paymentStatus && /paid|completed|success/i.test(paymentStatus)
+      ? 'paid'
+      : paymentStatus && /cancel|failed|refund/i.test(paymentStatus)
+        ? 'cancelled'
+        : paymentStatus
+          ? 'awaiting_payment'
+          : 'quote');
   return {
     id: String(row.id),
-    orderNumber: String(row.order_number || `GVL-${String(row.id).slice(0, 6).toUpperCase()}`),
+    orderNumber: String(row.order_number || orderReference || `GVL-${String(row.id).slice(0, 6).toUpperCase()}`),
     leadId: row.lead_id ? String(row.lead_id) : null,
+    customerId: row.customer_id ? String(row.customer_id) : null,
     customerName: String(row.customer_name || ''),
     customerPhone: String(row.customer_phone || ''),
     customerEmail: String(row.customer_email || ''),
@@ -46,19 +83,30 @@ function mapOrder(row: Record<string, unknown>, actorNames: Map<string, string>)
     productName: String(row.product_name || ''),
     quantity: Math.max(1, Number(row.quantity) || 1),
     unitPriceUgx: Math.max(0, Number(row.unit_price_ugx) || 0),
-    deliveryFeeUgx: Math.max(0, Number(row.delivery_fee_ugx) || 0),
+    deliveryFeeUgx:
+      row.delivery_fee_ugx !== undefined && row.delivery_fee_ugx !== null
+        ? Math.max(0, Number(row.delivery_fee_ugx) || 0)
+        : shippingCost ?? 0,
     amountPaidUgx: Math.max(0, Number(row.amount_paid_ugx) || 0),
-    paymentMethod: String(row.payment_method || ''),
-    paymentReference: String(row.payment_reference || ''),
-    deliveryAddress: String(row.delivery_address || ''),
+    paymentMethod: String(row.payment_method || (selarReference || selarTransactionId ? 'Selar' : '')),
+    paymentReference: String(row.payment_reference || selarReference || selarTransactionId || ''),
+    deliveryAddress: String(row.delivery_address || shippingAddress || ''),
     deliveryStatus: (row.delivery_status as DeliveryStatus) || 'pending',
-    status: (row.status as OrderStatus) || 'quote',
+    status: derivedStatus,
     notes: String(row.notes || ''),
     approvedBy: approvedById ? actorNames.get(approvedById) || 'Admin' : null,
     approvedAt: row.approved_at ? String(row.approved_at) : null,
     createdBy: createdById ? actorNames.get(createdById) || 'Team member' : 'Team member',
     createdAt: String(row.created_at || new Date().toISOString()),
     updatedAt: String(row.updated_at || new Date().toISOString()),
+    orderReference,
+    selarReference,
+    selarTransactionId,
+    paymentStatus,
+    shippingAddress,
+    shippingInfo,
+    shippingCost,
+    totalAmount,
   };
 }
 

@@ -6,3 +6,10 @@ coverage/
 *.log
 .env*
 !.env.example
+data/gavalter-store.json
+data/*.tmp
+android/app/build/
+*.apk
+*.aab
+*.keystore
+*.jks

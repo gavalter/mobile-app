@@ -112,7 +112,7 @@ export async function probeSupabaseConnection(): Promise<{
 }> {
   const url = getEnv('SUPABASE_URL');
   const anon = getEnv('SUPABASE_ANON_KEY');
-  const service = getEnv('SUPABASE_SERVICE_ROLE_KEY');
+  const service = getEnv('SUPABASE_SERVICE_ROLE_KEY') || getEnv('SUPABASE_SECRET_KEY');
 
   let urlFormat = 'missing';
   if (url) {
@@ -368,7 +368,7 @@ export async function sbSetupAdmin(input: {
       id: created.user.id,
       full_name: input.name,
       email: input.email,
-      role: 'super_admin',
+      role: 'admin',
     })
     .select()
     .single();
@@ -387,11 +387,11 @@ export async function sbSetupAdmin(input: {
 
   await sbAppendAudit({
     actorId: created.user.id,
-    actorRole: 'super_admin',
+    actorRole: 'admin',
     action: 'admin_setup',
     entityType: 'user',
     entityId: created.user.id,
-    details: `Initial super admin account claimed for ${input.email}`,
+    details: `Initial admin account claimed for ${input.email}`,
   });
 
   return {
@@ -459,6 +459,60 @@ export async function sbVerifyToken(token: string): Promise<AuthUser | null> {
 
   if (!profile) return null;
   return mapProfile(profile as ProfileRow);
+}
+
+export async function sbChangePassword(
+  userId: string,
+  email: string,
+  currentPassword: string,
+  newPassword: string,
+  actorRole: UserRole
+): Promise<{ ok: boolean; error?: string }> {
+  const { admin, anon } = requireClients();
+  const verifyRes = await anon.auth.signInWithPassword({ email, password: currentPassword });
+  if (verifyRes.error || !verifyRes.data.user || verifyRes.data.user.id !== userId) {
+    return { ok: false, error: 'Current password is incorrect.' };
+  }
+  const updateRes = await admin.auth.admin.updateUserById(userId, { password: newPassword });
+  if (updateRes.error) {
+    return { ok: false, error: updateRes.error.message };
+  }
+  await sbAppendAudit({
+    actorId: userId,
+    actorRole,
+    action: 'password_changed',
+    entityType: 'user',
+    entityId: userId,
+    details: 'User changed their own password',
+  });
+  return { ok: true };
+}
+
+export async function sbAdminResetPassword(
+  targetUserId: string,
+  newPassword: string,
+  actor: AuthUser
+): Promise<{ ok: boolean; error?: string; targetRole?: UserRole; targetEmail?: string }> {
+  const { admin } = requireClients();
+  const { data: profile } = await admin
+    .from('profiles')
+    .select('id, email, role')
+    .eq('id', targetUserId)
+    .maybeSingle();
+  if (!profile) return { ok: false, error: 'Team member not found.' };
+  const targetRole = (profile as { role?: UserRole }).role || 'sales';
+  const targetEmail = String((profile as { email?: string }).email || '');
+  const updateRes = await admin.auth.admin.updateUserById(targetUserId, { password: newPassword });
+  if (updateRes.error) return { ok: false, error: updateRes.error.message };
+  await sbAppendAudit({
+    actorId: actor.id,
+    actorRole: actor.role,
+    action: 'password_reset',
+    entityType: 'user',
+    entityId: targetUserId,
+    details: `Reset password for ${targetEmail || targetUserId}`,
+  });
+  return { ok: true, targetRole, targetEmail };
 }
 
 export async function sbAppendAudit(input: {
@@ -956,18 +1010,31 @@ export async function sbRecentActivity(): Promise<ActivityItem[]> {
   }));
 }
 
+function isConfirmedOrderRow(row: Record<string, unknown>): boolean {
+  const status = typeof row.status === 'string' ? row.status.toLowerCase() : '';
+  if (status === 'paid' || status === 'dispatched' || status === 'delivered') return true;
+  if (status === 'cancelled') return false;
+  const payStatus = typeof row.payment_status === 'string' ? row.payment_status.toLowerCase() : '';
+  return /paid|completed|success/.test(payStatus);
+}
+
+function orderRowRevenueUgx(row: Record<string, unknown>): number {
+  const computed = (Number(row.quantity) || 0) * (Number(row.unit_price_ugx) || 0);
+  if (computed > 0) return computed;
+  const legacyTotal = row.total_amount ?? row.total;
+  return legacyTotal !== undefined && legacyTotal !== null ? Math.max(0, Number(legacyTotal) || 0) : 0;
+}
+
 export async function sbOrdersTotals(): Promise<{ ordersCount: number; totalSalesUgx: number }> {
   const { admin } = requireClients();
-  const { data, error } = await admin
-    .from('orders')
-    .select('quantity, unit_price_ugx, status')
-    .in('status', ['paid', 'dispatched', 'delivered']);
+  const { data, error } = await admin.from('orders').select('*').limit(500);
   if (error || !Array.isArray(data)) return { ordersCount: 0, totalSalesUgx: 0 };
+  const confirmed = (data as Record<string, unknown>[]).filter(isConfirmedOrderRow);
   let totalSalesUgx = 0;
-  for (const row of data as Array<{ quantity: number; unit_price_ugx: number }>) {
-    totalSalesUgx += (Number(row.quantity) || 0) * (Number(row.unit_price_ugx) || 0);
+  for (const row of confirmed) {
+    totalSalesUgx += orderRowRevenueUgx(row);
   }
-  return { ordersCount: data.length, totalSalesUgx };
+  return { ordersCount: confirmed.length, totalSalesUgx };
 }
 
 export interface AuthorizedWorkspaceSnapshot {
@@ -1036,7 +1103,7 @@ export async function sbGetAuthorizedSnapshotForUser(
     userClient.from('leads').select('*').order('updated_at', { ascending: false }).limit(50),
     userClient.from('lead_logs').select('lead_id, log_type, summary, completed, due_date, created_at').order('created_at', { ascending: false }).limit(150),
     userClient.from('products').select('*').order('is_lead_product', { ascending: false }).limit(50),
-    userClient.from('orders').select('quantity, unit_price_ugx, status').in('status', ['paid', 'dispatched', 'delivered']).limit(200),
+    userClient.from('orders').select('*').limit(200),
   ]);
 
   if (leadsRes.error) {
@@ -1056,7 +1123,7 @@ export async function sbGetAuthorizedSnapshotForUser(
     created_at: string;
   }>);
   const productRows = ((productsRes.data || []) as ProductRow[]);
-  const orderRows = ((ordersRes.data || []) as Array<{ quantity: number; unit_price_ugx: number; status: string }>);
+  const orderRows = ((ordersRes.data || []) as Record<string, unknown>[]).filter(isConfirmedOrderRow);
 
   sourcesUsed.push(`leads (${leadRows.length} rows via RLS)`);
   sourcesUsed.push(`products (${productRows.length} rows via RLS)`);
@@ -1102,11 +1169,11 @@ export async function sbGetAuthorizedSnapshotForUser(
 
   let totalSalesUgx = 0;
   for (const o of orderRows) {
-    totalSalesUgx += (Number(o.quantity) || 0) * (Number(o.unit_price_ugx) || 0);
+    totalSalesUgx += orderRowRevenueUgx(o);
   }
 
   let recentAudit: AuthorizedWorkspaceSnapshot['recentAudit'];
-  if (user.role === 'admin' || user.role === 'super_admin') {
+  if (user.role === 'admin') {
     const auditRes = await userClient
       .from('audit_log')
       .select('action, entity_type, details, created_at')
@@ -1200,7 +1267,7 @@ export async function sbTestUserScopedAccess(
     const [productsRes, leadsRes, auditRes] = await Promise.all([
       userClient.from('products').select('id', { count: 'exact', head: true }),
       userClient.from('leads').select('id', { count: 'exact', head: true }),
-      user.role === 'admin' || user.role === 'super_admin'
+      user.role === 'admin'
         ? userClient.from('audit_log').select('id', { count: 'exact', head: true })
         : Promise.resolve({ error: null, count: null }),
     ]);
@@ -1217,7 +1284,7 @@ export async function sbTestUserScopedAccess(
       `products=${productsRes.count ?? 0}`,
       `leads=${leadsRes.count ?? 0}`,
     ];
-    if ((user.role === 'admin' || user.role === 'super_admin') && !auditRes.error) {
+    if (user.role === 'admin' && !auditRes.error) {
       parts.push(`audit_log=${auditRes.count ?? 0}`);
     }
     return {

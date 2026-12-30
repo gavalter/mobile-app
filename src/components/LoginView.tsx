@@ -22,8 +22,6 @@ export function LoginView({ needsSetup, adminEmailHint, startupError, onAuthenti
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
-  const [mfaToken, setMfaToken] = useState<string | null>(null);
-  const [mfaCode, setMfaCode] = useState('');
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -42,20 +40,9 @@ export function LoginView({ needsSetup, adminEmailHint, startupError, onAuthenti
 
     setSubmitting(true);
     try {
-      if (mfaToken) {
-        const verified = await api.mfaChallenge(mfaToken, mfaCode.trim());
-        setAuthToken(verified.token);
-        onAuthenticated(verified.user);
-        return;
-      }
       const result = needsSetup
         ? await api.setupAdmin({ name: name.trim(), email: email.trim(), password })
         : await api.login({ email: email.trim(), password });
-      if (result.mfaRequired && result.mfaToken) {
-        setMfaToken(result.mfaToken);
-        setMfaCode('');
-        return;
-      }
       if (result.token) {
         setAuthToken(result.token);
       }
@@ -128,18 +115,12 @@ export function LoginView({ needsSetup, adminEmailHint, startupError, onAuthenti
 
           <div className="my-8 max-w-md w-full mx-auto lg:mx-0">
             <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-[#F3EDE0]">
-              {mfaToken
-                ? 'Two-factor verification'
-                : needsSetup
-                  ? 'Set up owner account'
-                  : 'Sign in to workspace'}
+              {needsSetup ? 'Set up owner account' : 'Sign in to workspace'}
             </h2>
             <p className="mt-2 text-sm leading-relaxed text-[#9AA5B8]">
-              {mfaToken
-                ? 'Enter the 6-digit code from your authenticator app or a single-use recovery code.'
-                : needsSetup
-                  ? 'Create the first Super Admin login for Gavalter AI. Once saved, setup locks automatically.'
-                  : 'Enter your work email and password to access your GAVALTER operating system.'}
+              {needsSetup
+                ? 'Create the first Admin login for Gavalter AI. Once saved, setup locks automatically.'
+                : 'Enter your work email and password to access your GAVALTER operating system.'}
             </p>
 
             {(error || startupError) && (
@@ -151,45 +132,6 @@ export function LoginView({ needsSetup, adminEmailHint, startupError, onAuthenti
               </div>
             )}
 
-            {mfaToken ? (
-              <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-                <div>
-                  <label htmlFor="mfa-code" className="block text-xs font-semibold text-[#C7D0DE]">
-                    Authenticator or recovery code
-                  </label>
-                  <input
-                    id="mfa-code"
-                    type="text"
-                    required
-                    autoFocus
-                    autoComplete="one-time-code"
-                    value={mfaCode}
-                    onChange={(e) => setMfaCode(e.target.value)}
-                    placeholder="6-digit code or XXXX-XXXX"
-                    className="mt-1.5 w-full rounded-xl border border-[#1E283A] bg-[#0A0D12] px-4 py-3 font-mono text-base tracking-widest text-[#F3EDE0] placeholder:text-[#5C6980] focus:border-[#2E8BFF] focus:outline-none"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={submitting || !mfaCode.trim()}
-                  className="inline-flex w-full min-h-[48px] items-center justify-center gap-2 rounded-xl bg-[#2E8BFF] px-5 py-3 text-sm font-bold text-[#07101E] transition-colors hover:bg-[#4C9DFF] disabled:opacity-60"
-                >
-                  <span>{submitting ? 'Verifying...' : 'Verify & sign in'}</span>
-                  {!submitting && <ArrowRight className="h-4 w-4" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMfaToken(null);
-                    setMfaCode('');
-                    setError(null);
-                  }}
-                  className="w-full py-2 text-xs font-medium text-[#9AA5B8] hover:text-[#F3EDE0]"
-                >
-                  Back to password login
-                </button>
-              </form>
-            ) : (
             <form onSubmit={handleSubmit} className="mt-6 space-y-4">
               {needsSetup && (
                 <div>
@@ -288,7 +230,6 @@ export function LoginView({ needsSetup, adminEmailHint, startupError, onAuthenti
                 {!submitting && <ArrowRight className="h-4 w-4" />}
               </button>
             </form>
-            )}
           </div>
 
           <div className="flex items-center gap-2 text-xs text-[#6D7A90]">

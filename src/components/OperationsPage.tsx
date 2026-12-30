@@ -67,7 +67,7 @@ interface OperationsPageProps {
 }
 
 export function OperationsPage({ user, leads, onRefreshWorkspace }: OperationsPageProps) {
-  const isAdmin = user.role === 'admin' || user.role === 'super_admin';
+  const isAdmin = user.role === 'admin';
   const [tab, setTab] = useState<OpTab>('customers');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -705,7 +705,7 @@ export function OperationsPage({ user, leads, onRefreshWorkspace }: OperationsPa
             <Lock className="mx-auto h-6 w-6 text-[#B88B58]" />
             <p className="text-sm font-semibold text-[#F3EDE0]">Administrator access required</p>
             <p className="text-xs text-[#9AA5B8]">
-              Expenses, COGS, and P&amp;L financial reports are restricted to Admin and Super Admin roles.
+              Expenses, COGS, and P&amp;L financial reports are restricted to Admin accounts.
             </p>
           </div>
         ) : (

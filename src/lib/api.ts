@@ -22,7 +22,6 @@ import type {
   IntelligenceResponse,
   Lead,
   LogType,
-  MfaStatus,
   Order,
   OrderStatus,
   OverviewSummary,
@@ -49,12 +48,9 @@ export interface AuthStatusResponse {
 export interface AuthSuccessResponse {
   token?: string;
   user: AuthUser;
-  mfaRequired?: boolean;
-  mfaToken?: string;
 }
 
 export interface SecurityPolicy {
-  requireMfaForSuperAdmin: boolean;
   sessionTimeoutMinutes: number;
   updatedAt: string;
 }
@@ -72,6 +68,7 @@ export function getAuthToken(): string | null {
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
     ...(options.headers as Record<string, string> | undefined),
   };
   if (inMemoryToken) {
@@ -80,6 +77,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
   const res = await fetch(resolveApiUrl(path), {
     ...options,
+    credentials: 'include',
     headers,
   });
 
@@ -107,6 +105,11 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   me: () => request<{ user: AuthUser }>('/api/auth/me'),
+  changePassword: (payload: { currentPassword: string; newPassword: string }) =>
+    request<{ ok: boolean }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
 
   getOverview: () => request<OverviewSummary>('/api/overview'),
@@ -297,6 +300,11 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ role }),
     }),
+  resetMemberPassword: (id: string, newPassword: string) =>
+    request<{ ok: boolean }>(`/api/team/${encodeURIComponent(id)}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ newPassword }),
+    }),
 
   getAuditLog: () => request<{ entries: AuditEntry[] }>('/api/audit'),
 
@@ -398,30 +406,12 @@ export const api = {
   getTraceability: (entityId: string) =>
     request<TraceabilityReport>(`/api/trace/${encodeURIComponent(entityId)}`),
 
-  // Security Policy & TOTP MFA
+  // Security Policy (Session Timeout)
   getSecurityPolicy: () => request<{ policy: SecurityPolicy }>('/api/security/policy'),
-  updateSecurityPolicy: (payload: Partial<Pick<SecurityPolicy, 'requireMfaForSuperAdmin' | 'sessionTimeoutMinutes'>>) =>
+  updateSecurityPolicy: (payload: Partial<Pick<SecurityPolicy, 'sessionTimeoutMinutes'>>) =>
     request<{ policy: SecurityPolicy }>('/api/security/policy', {
       method: 'PATCH',
       body: JSON.stringify(payload),
-    }),
-  mfaStatus: () => request<MfaStatus & { localAccount?: boolean }>('/api/auth/mfa/status'),
-  mfaEnroll: () =>
-    request<{ secret: string; otpauthUri: string }>('/api/auth/mfa/enroll', { method: 'POST' }),
-  mfaVerifyEnroll: (code: string) =>
-    request<{ enabled: boolean; recoveryCodes: string[] }>('/api/auth/mfa/verify-enroll', {
-      method: 'POST',
-      body: JSON.stringify({ code }),
-    }),
-  mfaChallenge: (mfaToken: string, code: string) =>
-    request<{ token: string; user: AuthUser }>('/api/auth/mfa/challenge', {
-      method: 'POST',
-      body: JSON.stringify({ mfaToken, code }),
-    }),
-  mfaDisable: (code: string) =>
-    request<{ enabled: boolean }>('/api/auth/mfa/disable', {
-      method: 'POST',
-      body: JSON.stringify({ code }),
     }),
 
   // Google Sheets Auto-Sync (passes client-side OAuth access token via header)

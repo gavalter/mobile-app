@@ -144,6 +144,14 @@ export default function App() {
         setNeedsSetup(status.needsSetup);
         setAdminEmailHint(status.adminEmailHint);
         setAuthStatusError(null);
+        if (!status.needsSetup) {
+          try {
+            const me = await api.me();
+            if (active && me.user) setUser(me.user);
+          } catch {
+            // No valid session cookie — stay on login view
+          }
+        }
       } catch (err) {
         if (!active) return;
         setAuthStatusError(err instanceof Error ? err.message : 'Unable to reach workspace server.');

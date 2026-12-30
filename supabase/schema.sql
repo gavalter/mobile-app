@@ -4,11 +4,7 @@
 create extension if not exists "pgcrypto";
 
 do $$ begin
-  create type public.user_role as enum ('super_admin', 'admin', 'sales');
-exception when duplicate_object then null; end $$;
-
-do $$ begin
-  alter type public.user_role add value if not exists 'super_admin' before 'admin';
+  create type public.user_role as enum ('admin', 'sales');
 exception when duplicate_object then null; end $$;
 
 do $$ begin
@@ -41,13 +37,12 @@ create table if not exists public.profiles (
   full_name text not null,
   email text not null unique,
   role public.user_role not null default 'sales',
-  mfa_enabled boolean not null default false,
-  mfa_verified_at timestamptz,
   created_at timestamptz not null default now()
 );
 
-alter table public.profiles add column if not exists mfa_enabled boolean not null default false;
-alter table public.profiles add column if not exists mfa_verified_at timestamptz;
+-- If upgrading an older deployment that had MFA columns, dropping them is optional and safe:
+-- alter table public.profiles drop column if exists mfa_enabled;
+-- alter table public.profiles drop column if exists mfa_verified_at;
 
 -- Leads CRM
 create table if not exists public.leads (
@@ -138,6 +133,38 @@ alter table public.orders add column if not exists delivery_status public.delive
 alter table public.orders add column if not exists notes text not null default '';
 alter table public.orders add column if not exists approved_by uuid references public.profiles(id) on delete set null;
 alter table public.orders add column if not exists approved_at timestamptz;
+
+-- Shared website + GAVALTER AI compatibility:
+-- Do NOT alter/drop existing website storefront columns if present on public.orders:
+--   order_reference, customer_name, customer_email, customer_phone, selar_reference,
+--   selar_transaction_id, payment_status, shipping_address, shipping_info,
+--   shipping_cost, total_amount, order_number, product_id.
+-- Ensure nullable lead_id exists on pre-existing orders tables without modifying existing rows.
+alter table public.orders add column if not exists lead_id uuid references public.leads(id) on delete set null;
+
+do $$
+begin
+  if exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'orders' and column_name = 'lead_id' and udt_name = 'uuid'
+  ) and not exists (
+    select 1
+    from pg_constraint con
+    join pg_class rel on rel.oid = con.conrelid
+    join pg_namespace nsp on nsp.oid = rel.relnamespace
+    join pg_attribute att on att.attrelid = rel.oid and att.attnum = any(con.conkey)
+    join pg_class frel on frel.oid = con.confrelid
+    join pg_namespace fnsp on fnsp.oid = frel.relnamespace
+    where con.contype = 'f'
+      and nsp.nspname = 'public' and rel.relname = 'orders'
+      and att.attname = 'lead_id'
+      and fnsp.nspname = 'public' and frel.relname = 'leads'
+  ) then
+    alter table public.orders
+      add constraint orders_lead_id_fkey
+      foreign key (lead_id) references public.leads(id) on delete set null;
+  end if;
+end $$;
 
 -- Human-in-the-loop Approval Requests for AI & sensitive actions
 create table if not exists public.approval_requests (
@@ -287,7 +314,7 @@ create table if not exists public.sheet_sync_log (
   created_at timestamptz not null default now()
 );
 
--- Helpers: check admin / super_admin role
+-- Helper: check admin role
 create or replace function public.is_admin()
 returns boolean
 language sql
@@ -297,20 +324,7 @@ set search_path = public
 as $$
   select exists (
     select 1 from public.profiles
-    where id = auth.uid() and role in ('admin', 'super_admin')
-  );
-$$;
-
-create or replace function public.is_super_admin()
-returns boolean
-language sql
-stable
-security definer
-set search_path = public
-as $$
-  select exists (
-    select 1 from public.profiles
-    where id = auth.uid() and role = 'super_admin'
+    where id = auth.uid() and role = 'admin'
   );
 $$;
 
@@ -465,10 +479,11 @@ alter table public.orders add column if not exists customer_id uuid references p
 
 create table if not exists public.business_security_policy (
   id text primary key default 'default',
-  require_mfa_for_super_admin boolean not null default true,
   session_timeout_minutes integer not null default 10080 check (session_timeout_minutes >= 15),
   updated_at timestamptz not null default now()
 );
+-- Legacy column drop (optional when upgrading from older deployments):
+-- alter table public.business_security_policy drop column if exists require_mfa;
 
 create table if not exists public.sheet_sync_config (
   id text primary key default 'default',
@@ -488,9 +503,9 @@ alter table public.business_security_policy enable row level security;
 alter table public.sheet_sync_config enable row level security;
 
 drop policy if exists "sec_policy_select_team" on public.business_security_policy;
-drop policy if exists "sec_policy_modify_super_admin" on public.business_security_policy;
+drop policy if exists "sec_policy_modify_admin" on public.business_security_policy;
 create policy "sec_policy_select_team" on public.business_security_policy for select using (auth.uid() is not null);
-create policy "sec_policy_modify_super_admin" on public.business_security_policy for all using (public.is_super_admin()) with check (public.is_super_admin());
+create policy "sec_policy_modify_admin" on public.business_security_policy for all using (public.is_admin()) with check (public.is_admin());
 
 drop policy if exists "sheet_cfg_select_admin" on public.sheet_sync_config;
 drop policy if exists "sheet_cfg_modify_admin" on public.sheet_sync_config;
@@ -498,13 +513,38 @@ create policy "sheet_cfg_select_admin" on public.sheet_sync_config for select us
 create policy "sheet_cfg_modify_admin" on public.sheet_sync_config for all using (public.is_admin()) with check (public.is_admin());
 
 -- Helpful indexes for end-to-end traceability & fast sync queries
-create index if not exists idx_leads_updated_at on public.leads(updated_at desc);
-create index if not exists idx_lead_logs_lead_id on public.lead_logs(lead_id);
-create index if not exists idx_customers_lead_id on public.customers(lead_id);
-create index if not exists idx_orders_lead_id on public.orders(lead_id);
-create index if not exists idx_orders_customer_id on public.orders(customer_id);
-create index if not exists idx_expenses_order_id on public.expenses(order_id);
-create index if not exists idx_warranty_order_id on public.warranty_claims(order_id);
-create index if not exists idx_warranty_customer_id on public.warranty_claims(customer_id);
-create index if not exists idx_audit_created_at on public.audit_log(created_at desc);
-
+-- Each index is guarded so existing tables missing an optional/upgrade column never throw ERROR 42703.
+do $$
+declare
+  idx record;
+begin
+  for idx in
+    select * from (values
+      ('idx_leads_updated_at',       'leads',           'updated_at',  'updated_at desc'),
+      ('idx_lead_logs_lead_id',      'lead_logs',       'lead_id',     'lead_id'),
+      ('idx_customers_lead_id',      'customers',       'lead_id',     'lead_id'),
+      ('idx_orders_lead_id',         'orders',          'lead_id',     'lead_id'),
+      ('idx_orders_customer_id',     'orders',          'customer_id', 'customer_id'),
+      ('idx_expenses_order_id',      'expenses',        'order_id',    'order_id'),
+      ('idx_warranty_order_id',      'warranty_claims', 'order_id',    'order_id'),
+      ('idx_warranty_customer_id',   'warranty_claims', 'customer_id', 'customer_id'),
+      ('idx_audit_created_at',       'audit_log',       'created_at',  'created_at desc')
+    ) as v(index_name, table_name, column_name, index_expr)
+  loop
+    if exists (
+      select 1 from information_schema.columns
+      where table_schema = 'public'
+        and table_name = idx.table_name
+        and column_name = idx.column_name
+    ) then
+      execute format(
+        'create index if not exists %I on public.%I (%s)',
+        idx.index_name,
+        idx.table_name,
+        idx.index_expr
+      );
+    else
+      raise notice 'Skipped index %: public.% does not have column %.', idx.index_name, idx.table_name, idx.column_name;
+    end if;
+  end loop;
+end $$;

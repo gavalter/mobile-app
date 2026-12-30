@@ -49,6 +49,7 @@ export interface AuthSuccessResponse {
   token?: string;
   user: AuthUser;
   mfaRequired?: boolean;
+  mfaSetupRequired?: boolean;
   mfaToken?: string;
 }
 
@@ -59,6 +60,30 @@ export interface SecurityPolicy {
 }
 
 let inMemoryToken: string | null = null;
+const API_BASE_URL_KEY = 'gavalter.apiBaseUrl';
+
+export function getApiBaseUrl(): string {
+  if (typeof window !== 'undefined') {
+    const savedUrl = window.localStorage.getItem(API_BASE_URL_KEY)?.trim();
+    if (savedUrl) return savedUrl.replace(/\/+$/, '');
+  }
+  return import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, '') ?? '';
+}
+
+export function saveApiBaseUrl(value: string): void {
+  const parsed = new URL(value.trim());
+  const isLocalDevelopment =
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+  if (parsed.protocol !== 'https:' && !isLocalDevelopment) {
+    throw new Error('Use an HTTPS API address. HTTP is allowed only for localhost development.');
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('Enter only the API server origin, without credentials, query, or fragment.');
+  }
+  const baseUrl = parsed.toString().replace(/\/+$/, '');
+  window.localStorage.setItem(API_BASE_URL_KEY, baseUrl);
+}
 
 export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
@@ -77,10 +102,20 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.Authorization = `Bearer ${inMemoryToken}`;
   }
 
-  const res = await fetch(path, {
-    ...options,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${getApiBaseUrl()}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch (err) {
+    if (err instanceof TypeError) {
+      throw new Error(
+        `Cannot reach the GAVALTER API${getApiBaseUrl() ? ` at ${getApiBaseUrl()}` : ''}. Check the HTTPS address and network connection.`
+      );
+    }
+    throw err;
+  }
 
   const contentType = res.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await res.json() : null;
@@ -88,6 +123,10 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   if (!res.ok) {
     const message = data && typeof data.error === 'string' ? data.error : `Request failed (${res.status})`;
     throw new Error(message);
+  }
+
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('The API returned an empty or invalid response. Check the API address and try again.');
   }
 
   return data as T;

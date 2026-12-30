@@ -1,4 +1,13 @@
+import crypto from 'crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import {
+  decryptMfaSecret,
+  encryptMfaSecret,
+  generateRecoveryCodes,
+  hashRecoveryCode,
+  timingSafeEqualString,
+  verifyTotpToken,
+} from './auth.ts';
 import type {
   ActivityItem,
   AuthUser,
@@ -40,6 +49,12 @@ let cachedAnon = '';
 let cachedService = '';
 let adminClient: SupabaseClient | null = null;
 let anonClient: SupabaseClient | null = null;
+const pendingMfaChallenges = new Map<string, {
+  accessToken: string;
+  user: AuthUser;
+  expiresAt: number;
+  attempts: number;
+}>();
 
 function getClients(): { admin: SupabaseClient; anon: SupabaseClient } | null {
   if (!isSupabaseConfigured()) return null;
@@ -157,6 +172,22 @@ export async function probeSupabaseConnection(): Promise<{
   try {
     const { error, status } = await clients.admin.from('products').select('id').limit(1);
     if (!error) {
+      const { error: mfaError } = await clients.admin
+        .from('authenticator_mfa')
+        .select('user_id')
+        .limit(1);
+      if (mfaError) {
+        return {
+          configured: true,
+          urlFormat,
+          anonKeyFormat,
+          serviceKeyFormat,
+          reachable: true,
+          schemaReady: false,
+          statusCode: status,
+          detail: 'Supabase is reachable, but the authenticator_mfa table is missing. Apply the repository schema and migrations.',
+        };
+      }
       return {
         configured: true,
         urlFormat,
@@ -203,6 +234,7 @@ interface ProfileRow {
   email: string;
   role: UserRole;
   created_at: string;
+  mfa_enabled?: boolean;
 }
 
 interface LeadRow {
@@ -267,6 +299,7 @@ function mapProfile(row: ProfileRow): AuthUser {
     name: row.full_name,
     email: row.email,
     role: row.role,
+    mfaEnabled: Boolean(row.mfa_enabled),
     createdAt: row.created_at,
   };
 }
@@ -344,7 +377,7 @@ export async function sbSetupAdmin(input: {
   name: string;
   email: string;
   password: string;
-}): Promise<{ token: string; user: AuthUser }> {
+}): Promise<{ token: string; user: AuthUser; mfaSetupRequired: true }> {
   const { admin, anon } = requireClients();
   const alreadyHasAdmin = !(await sbNeedsSetup());
   if (alreadyHasAdmin) {
@@ -397,10 +430,15 @@ export async function sbSetupAdmin(input: {
   return {
     token: sessionData.session.access_token,
     user: mapProfile(profile as ProfileRow),
+    mfaSetupRequired: true,
   };
 }
 
-export async function sbLogin(email: string, password: string): Promise<{ token: string; user: AuthUser } | null> {
+export type SupabaseLoginResult =
+  | { token: string; user: AuthUser; mfaSetupRequired?: boolean }
+  | { mfaRequired: true; mfaSetupRequired: false; mfaToken: string; user: AuthUser };
+
+export async function sbLogin(email: string, password: string): Promise<SupabaseLoginResult | null> {
   const { admin, anon } = requireClients();
   const { data, error } = await anon.auth.signInWithPassword({ email, password });
   if (error || !data.session || !data.user) {
@@ -435,6 +473,24 @@ export async function sbLogin(email: string, password: string): Promise<{ token:
 
   if (!profile) return null;
   const user = mapProfile(profile as ProfileRow);
+  if (user.role === 'admin' || user.role === 'super_admin') {
+    const mfa = await sbGetMfaRecord(user.id);
+    if (mfa?.enabled && mfa.secret_ciphertext) {
+      const mfaToken = crypto.randomBytes(32).toString('base64url');
+      pendingMfaChallenges.set(mfaToken, {
+        accessToken: data.session.access_token,
+        user,
+        expiresAt: Date.now() + 5 * 60 * 1000,
+        attempts: 0,
+      });
+      return { mfaRequired: true, mfaSetupRequired: false, mfaToken, user };
+    }
+    return {
+      token: data.session.access_token,
+      user,
+      mfaSetupRequired: true,
+    };
+  }
   await sbAppendAudit({
     actorId: user.id,
     actorRole: user.role,
@@ -444,6 +500,167 @@ export async function sbLogin(email: string, password: string): Promise<{ token:
     details: 'Signed in',
   });
   return { token: data.session.access_token, user };
+}
+
+interface MfaRecord {
+  user_id: string;
+  secret_ciphertext: string | null;
+  pending_secret_ciphertext: string | null;
+  enabled: boolean;
+  recovery_hashes: string[];
+  verified_at: string | null;
+}
+
+async function sbGetMfaRecord(userId: string): Promise<MfaRecord | null> {
+  const { admin } = requireClients();
+  const { data, error } = await admin
+    .from('authenticator_mfa')
+    .select('user_id,secret_ciphertext,pending_secret_ciphertext,enabled,recovery_hashes,verified_at')
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (error) {
+    console.error('Supabase MFA lookup failed:', error.message);
+    throw new Error('Supabase MFA storage is unavailable. Apply the latest schema migration.');
+  }
+  return data as MfaRecord | null;
+}
+
+export async function sbMfaStatus(userId: string): Promise<{
+  enabled: boolean;
+  verifiedAt: string | null;
+  recoveryCodesRemaining: number;
+}> {
+  const record = await sbGetMfaRecord(userId);
+  return {
+    enabled: Boolean(record?.enabled && record.secret_ciphertext),
+    verifiedAt: record?.verified_at || null,
+    recoveryCodesRemaining: record?.recovery_hashes?.length || 0,
+  };
+}
+
+export async function sbBeginMfaEnrollment(userId: string, secret: string): Promise<void> {
+  const { admin } = requireClients();
+  const { error } = await admin.from('authenticator_mfa').upsert(
+    {
+      user_id: userId,
+      pending_secret_ciphertext: encryptMfaSecret(secret),
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'user_id' }
+  );
+  if (error) throw new Error('Could not securely save the pending MFA enrollment.');
+}
+
+export async function sbCompleteMfaEnrollment(
+  userId: string,
+  code: string
+): Promise<string[]> {
+  const { admin } = requireClients();
+  const record = await sbGetMfaRecord(userId);
+  if (!record?.pending_secret_ciphertext) {
+    throw new Error('No pending MFA enrollment found. Start enrollment first.');
+  }
+  if (!verifyTotpToken(decryptMfaSecret(record.pending_secret_ciphertext), code)) {
+    throw new Error('Invalid 6-digit authenticator code. Check device time and try again.');
+  }
+  const recoveryCodes = generateRecoveryCodes(8);
+  const { error } = await admin.from('authenticator_mfa').upsert(
+    {
+      user_id: userId,
+      secret_ciphertext: record.pending_secret_ciphertext,
+      pending_secret_ciphertext: null,
+      enabled: true,
+      recovery_hashes: recoveryCodes.map(hashRecoveryCode),
+      verified_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'user_id' }
+  );
+  if (error) throw new Error('Could not save verified MFA enrollment.');
+  const { error: profileError } = await admin
+    .from('profiles')
+    .update({ mfa_enabled: true, mfa_verified_at: new Date().toISOString() })
+    .eq('id', userId);
+  if (profileError) throw new Error('MFA is saved but the profile status could not be updated.');
+  return recoveryCodes;
+}
+
+export async function sbCompleteMfaChallenge(
+  pendingToken: string,
+  code: string
+): Promise<{ token: string; user: AuthUser; usedRecovery: boolean } | null> {
+  const pending = pendingMfaChallenges.get(pendingToken);
+  if (!pending || pending.expiresAt < Date.now()) {
+    pendingMfaChallenges.delete(pendingToken);
+    return null;
+  }
+  pending.attempts += 1;
+  if (pending.attempts > 5) {
+    pendingMfaChallenges.delete(pendingToken);
+    return null;
+  }
+  const record = await sbGetMfaRecord(pending.user.id);
+  if (!record?.enabled || !record.secret_ciphertext) return null;
+  let valid = verifyTotpToken(decryptMfaSecret(record.secret_ciphertext), code);
+  let usedRecovery = false;
+  if (!valid) {
+    const hash = hashRecoveryCode(code);
+    const recoveryHashes = record.recovery_hashes || [];
+    const index = recoveryHashes.findIndex((candidate) => timingSafeEqualString(candidate, hash));
+    if (index >= 0) {
+      valid = true;
+      usedRecovery = true;
+    }
+  }
+  if (!valid) return null;
+  if (usedRecovery) {
+    const { admin } = requireClients();
+    const { data: consumed, error } = await admin.rpc('consume_authenticator_recovery_code', {
+      p_user_id: pending.user.id,
+      p_code_hash: hashRecoveryCode(code),
+    });
+    if (error) throw new Error('Could not consume recovery code. Apply the latest MFA migration and try again.');
+    if (!consumed) return null;
+  }
+  pendingMfaChallenges.delete(pendingToken);
+  await sbAppendAudit({
+    actorId: pending.user.id,
+    actorRole: pending.user.role,
+    action: usedRecovery ? 'login_mfa_recovery' : 'login_mfa_verified',
+    entityType: 'session',
+    entityId: pending.user.id,
+    details: usedRecovery ? 'Signed in with single-use recovery code' : 'Signed in with TOTP verification',
+  });
+  return { token: pending.accessToken, user: { ...pending.user, mfaEnabled: true }, usedRecovery };
+}
+
+export async function sbDisableMfa(userId: string): Promise<void> {
+  const { admin } = requireClients();
+  const { error } = await admin
+    .from('authenticator_mfa')
+    .delete()
+    .eq('user_id', userId);
+  if (error) throw new Error('Could not disable MFA.');
+  const { error: profileError } = await admin
+    .from('profiles')
+    .update({ mfa_enabled: false, mfa_verified_at: null })
+    .eq('id', userId);
+  if (profileError) throw new Error('MFA was removed but the profile status could not be updated.');
+}
+
+export async function sbLogout(accessToken: string): Promise<void> {
+  const url = getEnv('SUPABASE_URL').replace(/\/+$/, '');
+  const anonKey = getEnv('SUPABASE_ANON_KEY');
+  const response = await fetch(`${url}/auth/v1/logout?scope=global`, {
+    method: 'POST',
+    headers: {
+      apikey: anonKey,
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!response.ok && response.status !== 401) {
+    throw new Error('Supabase could not revoke the current refresh session.');
+  }
 }
 
 export async function sbVerifyToken(token: string): Promise<AuthUser | null> {

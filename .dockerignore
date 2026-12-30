@@ -1,0 +1,5 @@
+.env*
+.git
+android
+dist
+node_modules

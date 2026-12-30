@@ -1,12 +1,73 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
 import type { AuthUser, PermissionKey, UserRole } from '../src/types.ts';
-import type { StoredUser } from './store.ts';
-import { isSupabaseConfigured, sbVerifyToken } from './supabase.ts';
+import { loadStore, type StoredUser } from './store.ts';
+import { isSupabaseConfigured, sbMfaStatus, sbVerifyToken } from './supabase.ts';
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32);
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 const MFA_PENDING_TTL_MS = 1000 * 60 * 5; // 5 minutes
+const ENCRYPTED_MFA_PREFIX = 'enc:v1:';
+const revokedSessionTokens = new Map<string, number>();
+const consumedMfaPendingTokens = new Map<string, number>();
+
+function getMfaEncryptionKey(): Buffer {
+  const raw = process.env.MFA_ENCRYPTION_KEY?.trim() || '';
+  const key =
+    /^[a-f0-9]{64}$/i.test(raw)
+      ? Buffer.from(raw, 'hex')
+      : Buffer.from(raw, 'base64');
+  if (key.length !== 32) {
+    throw new Error('MFA_ENCRYPTION_KEY must be a 32-byte key encoded as 64 hex characters or base64.');
+  }
+  return key;
+}
+
+export function isEncryptedMfaSecret(value: string): boolean {
+  return value.startsWith(ENCRYPTED_MFA_PREFIX);
+}
+
+export function encryptMfaSecret(secret: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getMfaEncryptionKey(), iv);
+  const ciphertext = Buffer.concat([cipher.update(secret, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${ENCRYPTED_MFA_PREFIX}${iv.toString('base64url')}.${tag.toString('base64url')}.${ciphertext.toString('base64url')}`;
+}
+
+export function decryptMfaSecret(value: string): string {
+  if (!isEncryptedMfaSecret(value)) return value;
+  const [ivPart, tagPart, dataPart] = value.slice(ENCRYPTED_MFA_PREFIX.length).split('.');
+  if (!ivPart || !tagPart || !dataPart) throw new Error('Stored MFA secret is malformed.');
+  const decipher = crypto.createDecipheriv(
+    'aes-256-gcm',
+    getMfaEncryptionKey(),
+    Buffer.from(ivPart, 'base64url')
+  );
+  decipher.setAuthTag(Buffer.from(tagPart, 'base64url'));
+  return Buffer.concat([
+    decipher.update(Buffer.from(dataPart, 'base64url')),
+    decipher.final(),
+  ]).toString('utf8');
+}
+
+export function migrateLegacyMfaSecrets(users: StoredUser[]): boolean {
+  const needsMigration = users.some(
+    (user) =>
+      (user.mfaSecret && !isEncryptedMfaSecret(user.mfaSecret)) ||
+      (user.mfaPendingSecret && !isEncryptedMfaSecret(user.mfaPendingSecret))
+  );
+  if (!needsMigration) return false;
+  for (const user of users) {
+    if (user.mfaSecret && !isEncryptedMfaSecret(user.mfaSecret)) {
+      user.mfaSecret = encryptMfaSecret(user.mfaSecret);
+    }
+    if (user.mfaPendingSecret && !isEncryptedMfaSecret(user.mfaPendingSecret)) {
+      user.mfaPendingSecret = encryptMfaSecret(user.mfaPendingSecret);
+    }
+  }
+  return true;
+}
 
 export function isAdminRole(role?: UserRole): boolean {
   return role === 'admin' || role === 'super_admin';
@@ -125,6 +186,27 @@ export function verifyTotpToken(secret: string, token: string, window = 1): bool
     }
   }
   return false;
+}
+
+const mfaAttempts = new Map<string, { count: number; resetAt: number }>();
+const MFA_ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
+
+export function checkMfaAttempt(req: Request): boolean {
+  const key = `${req.ip || req.socket.remoteAddress || 'unknown'}:${req.body?.mfaToken || 'enroll'}`;
+  const now = Date.now();
+  const attempt = mfaAttempts.get(key);
+  if (mfaAttempts.size > 10000) {
+    for (const [attemptKey, entry] of mfaAttempts) {
+      if (entry.resetAt <= now) mfaAttempts.delete(attemptKey);
+    }
+  }
+  if (!attempt || attempt.resetAt <= now) {
+    mfaAttempts.set(key, { count: 1, resetAt: now + MFA_ATTEMPT_WINDOW_MS });
+    return true;
+  }
+  if (attempt.count >= 5) return false;
+  attempt.count += 1;
+  return true;
 }
 
 export function generateRecoveryCodes(count = 8): string[] {
@@ -252,11 +334,42 @@ function decodeSignedToken(token: string, expectedKind: 'session' | 'mfa_pending
 }
 
 export function verifyToken(token: string): AuthUser | null {
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  const revokedUntil = revokedSessionTokens.get(hash);
+  if (revokedUntil && revokedUntil > Date.now()) return null;
+  if (revokedUntil) revokedSessionTokens.delete(hash);
   return decodeSignedToken(token, 'session');
+}
+
+export function revokeSessionToken(token: string): void {
+  revokedSessionTokens.set(
+    crypto.createHash('sha256').update(token).digest('hex'),
+    Date.now() + TOKEN_TTL_MS
+  );
+  if (revokedSessionTokens.size > 1000) {
+    const now = Date.now();
+    for (const [hash, expiresAt] of revokedSessionTokens) {
+      if (expiresAt <= now) revokedSessionTokens.delete(hash);
+    }
+  }
 }
 
 export function verifyMfaPendingToken(token: string): AuthUser | null {
   return decodeSignedToken(token, 'mfa_pending');
+}
+
+export function consumeMfaPendingToken(token: string): boolean {
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  const consumedUntil = consumedMfaPendingTokens.get(hash);
+  if (consumedUntil && consumedUntil > Date.now()) return false;
+  if (consumedUntil) consumedMfaPendingTokens.delete(hash);
+  consumedMfaPendingTokens.set(hash, Date.now() + MFA_PENDING_TTL_MS);
+  if (consumedMfaPendingTokens.size > 1000) {
+    for (const [key, expiresAt] of consumedMfaPendingTokens) {
+      if (expiresAt <= Date.now()) consumedMfaPendingTokens.delete(key);
+    }
+  }
+  return true;
 }
 
 export function toPublicUser(user: StoredUser): AuthUser {
@@ -287,6 +400,24 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
     try {
       const sbUser = await sbVerifyToken(token);
       if (sbUser) {
+        const canEnrollMfa = [
+          '/api/auth/mfa/status',
+          '/api/auth/mfa/enroll',
+          '/api/auth/mfa/verify-enroll',
+          '/api/auth/mfa/disable',
+          '/api/auth/logout',
+          '/api/security/policy',
+        ].includes(req.path);
+        if (isAdminRole(sbUser.role) && !canEnrollMfa) {
+          const mfa = await sbMfaStatus(sbUser.id);
+          if (!mfa.enabled) {
+            res.status(403).json({
+              error: 'Set up authenticator-app two-factor authentication before using the workspace.',
+              code: 'mfa_setup_required',
+            });
+            return;
+          }
+        }
         req.user = sbUser;
         req.accessToken = token;
         next();
@@ -303,6 +434,28 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
   const user = verifyToken(token);
   if (!user) {
     res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+    return;
+  }
+  const storedUser = loadStore().users.find((candidate) => candidate.id === user.id);
+  const canEnrollMfa = [
+    '/api/auth/mfa/status',
+    '/api/auth/mfa/enroll',
+    '/api/auth/mfa/verify-enroll',
+    '/api/auth/mfa/disable',
+    '/api/auth/logout',
+    '/api/security/policy',
+  ].includes(req.path);
+  if (
+    storedUser &&
+    isAdminRole(user.role) &&
+    loadStore().securityPolicy.requireMfaForSuperAdmin &&
+    !storedUser.mfaEnabled &&
+    !canEnrollMfa
+  ) {
+    res.status(403).json({
+      error: 'Set up authenticator-app two-factor authentication before using the workspace.',
+      code: 'mfa_setup_required',
+    });
     return;
   }
   req.user = user;

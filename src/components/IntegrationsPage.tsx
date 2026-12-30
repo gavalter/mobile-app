@@ -12,7 +12,6 @@ import {
   ExternalLink,
   Wifi,
   WifiOff,
-  Lock,
 } from 'lucide-react';
 import { api, type SecurityPolicy } from '../lib/api';
 import {
@@ -59,14 +58,22 @@ interface IntegrationsPageProps {
   user: AuthUser;
   onRetryQueue: () => Promise<void>;
   onQueueChanged: () => Promise<void>;
+  initialTab?: IntTab;
+  onMfaEnabled?: () => void;
 }
 
-export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: IntegrationsPageProps) {
+export function IntegrationsPage({
+  user,
+  onRetryQueue,
+  onQueueChanged,
+  initialTab,
+  onMfaEnabled,
+}: IntegrationsPageProps) {
   const isAdmin = user.role === 'admin' || user.role === 'super_admin';
   const isSuperAdmin = user.role === 'super_admin';
   const isOnline = useOnlineStatus();
 
-  const [tab, setTab] = useState<IntTab>(isAdmin ? 'sheets' : 'security');
+  const [tab, setTab] = useState<IntTab>(initialTab || (isAdmin ? 'sheets' : 'security'));
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -165,18 +172,6 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
     }
   };
 
-  const handleToggleAutoSync = async () => {
-    if (!sheetsConfig) return;
-    setError(null);
-    try {
-      const res = await api.updateSheetsConfig({ autoSyncEnabled: !sheetsConfig.autoSyncEnabled });
-      setSheetsConfig(res.config);
-      setNotice(`Auto-sync ${res.config.autoSyncEnabled ? 'enabled' : 'disabled'}.`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not update auto-sync setting.');
-    }
-  };
-
   const handleCreateSpreadsheet = async () => {
     const token = getGoogleAccessToken();
     if (!token) {
@@ -268,6 +263,7 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
       setVerifyCode('');
       setNotice('Two-factor authentication is now enabled. Save your single-use recovery codes securely.');
       await loadSecurity();
+      onMfaEnabled?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid authenticator code.');
     } finally {
@@ -288,21 +284,6 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
       setError(err instanceof Error ? err.message : 'Could not disable MFA.');
     } finally {
       setBusy(false);
-    }
-  };
-
-  const handleToggleMfaPolicy = async () => {
-    if (!policy) return;
-    setError(null);
-    try {
-      const res = await api.updateSecurityPolicy({
-        requireMfaForSuperAdmin: !policy.requireMfaForSuperAdmin,
-      });
-      setPolicy(res.policy);
-      setNotice(`Mandatory Super Admin MFA policy ${res.policy.requireMfaForSuperAdmin ? 'enabled' : 'disabled'}.`);
-      await loadSecurity();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not update policy.');
     }
   };
 
@@ -481,15 +462,9 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
                 <span>Sync Now</span>
               </button>
               {sheetsConfig && (
-                <label className="ml-auto flex items-center gap-2 text-xs text-[#C7D0DE] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={sheetsConfig.autoSyncEnabled}
-                    onChange={() => void handleToggleAutoSync()}
-                    className="h-4 w-4 accent-[#2E8BFF]"
-                  />
-                  <span>Auto-sync enabled</span>
-                </label>
+                <span className="ml-auto text-xs text-[#9AA5B8]">
+                  Background sync unavailable; use Sync Now
+                </span>
               )}
             </div>
 
@@ -655,7 +630,13 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
               </form>
             )}
 
-            {mfa?.enabled && (
+            {mfa?.enabled && mfa.requiredForSuperAdmin && (
+              <p className="border-t border-[#1E283A] pt-4 text-xs text-[#9AA5B8]">
+                Administrator MFA is mandatory. Start a new enrollment to replace this authenticator.
+              </p>
+            )}
+
+            {mfa?.enabled && !mfa.requiredForSuperAdmin && (
               <div className="space-y-3 border-t border-[#1E283A] pt-4">
                 <p className="text-xs text-[#9AA5B8]">
                   Recovery codes remaining: <strong className="font-mono text-[#F3EDE0]">{mfa.recoveryCodesRemaining}</strong>
@@ -688,27 +669,14 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
           {policy && (
             <div className="bento-card p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
               <div>
-                <h3 className="font-display text-sm font-bold text-[#F3EDE0]">Mandatory Super Admin 2FA Policy</h3>
+                <h3 className="font-display text-sm font-bold text-[#F3EDE0]">Mandatory Administrator 2FA Policy</h3>
                 <p className="text-xs text-[#9AA5B8]">
-                  Prevents Super Admin accounts from disabling authenticator-app 2FA without updating security policy.
+                  Authenticator-app 2FA is always required for administrator accounts and cannot be disabled.
                 </p>
               </div>
-              {isSuperAdmin ? (
-                <label className="flex items-center gap-2 text-xs font-semibold text-[#F3EDE0] cursor-pointer shrink-0">
-                  <input
-                    type="checkbox"
-                    checked={policy.requireMfaForSuperAdmin}
-                    onChange={() => void handleToggleMfaPolicy()}
-                    className="h-4 w-4 accent-[#2E8BFF]"
-                  />
-                  <span>{policy.requireMfaForSuperAdmin ? 'Required' : 'Optional'}</span>
-                </label>
-              ) : (
-                <span className="inline-flex items-center gap-1.5 text-xs text-[#6D7A90]">
-                  <Lock className="h-3.5 w-3.5" />
-                  <span>Super Admin only ({policy.requireMfaForSuperAdmin ? 'Required' : 'Optional'})</span>
-                </span>
-              )}
+              <span className="rounded-full border border-[#2E8BFF]/40 bg-[#0F1B2B] px-3 py-1.5 text-xs font-semibold text-[#BFDBFE]">
+                Required
+              </span>
             </div>
           )}
 

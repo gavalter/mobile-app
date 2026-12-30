@@ -8,6 +8,10 @@ import {
 } from './store.ts';
 import {
   buildOtpAuthUri,
+  checkMfaAttempt,
+  consumeMfaPendingToken,
+  decryptMfaSecret,
+  encryptMfaSecret,
   generateRecoveryCodes,
   generateTotpSecret,
   hashRecoveryCode,
@@ -22,6 +26,14 @@ import {
   verifyTotpToken,
   type AuthenticatedRequest,
 } from './auth.ts';
+import {
+  isSupabaseConfigured,
+  sbBeginMfaEnrollment,
+  sbCompleteMfaChallenge,
+  sbCompleteMfaEnrollment,
+  sbDisableMfa,
+  sbMfaStatus,
+} from './supabase.ts';
 import type {
   Customer,
   Expense,
@@ -850,7 +862,11 @@ export function registerOsRoutes(app: Express): void {
   app.patch('/api/security/policy', requireAuth, requireSuperAdmin, (req: AuthenticatedRequest, res: Response) => {
     const state = loadStore();
     if (req.body?.requireMfaForSuperAdmin !== undefined) {
-      state.securityPolicy.requireMfaForSuperAdmin = Boolean(req.body.requireMfaForSuperAdmin);
+      if (req.body.requireMfaForSuperAdmin !== true) {
+        res.status(403).json({ error: 'Mandatory administrator MFA cannot be disabled.' });
+        return;
+      }
+      state.securityPolicy.requireMfaForSuperAdmin = true;
     }
     if (req.body?.sessionTimeoutMinutes !== undefined) {
       const m = Math.max(15, Math.min(60 * 24 * 30, num(req.body.sessionTimeoutMinutes) || 60 * 24 * 7));
@@ -870,7 +886,20 @@ export function registerOsRoutes(app: Express): void {
     res.json({ policy: state.securityPolicy });
   });
 
-  app.get('/api/auth/mfa/status', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/auth/mfa/status', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (isSupabaseConfigured()) {
+      try {
+        const mfa = await sbMfaStatus(req.user!.id);
+        res.json({
+          ...mfa,
+          requiredForSuperAdmin: isAdminRole(req.user!.role),
+          localAccount: true,
+        });
+      } catch (err) {
+        res.status(503).json({ error: err instanceof Error ? err.message : 'MFA status unavailable.' });
+      }
+      return;
+    }
     const s = loadStore();
     const user = s.users.find((u) => u.id === req.user!.id);
     res.json({
@@ -882,7 +911,20 @@ export function registerOsRoutes(app: Express): void {
     });
   });
 
-  app.post('/api/auth/mfa/enroll', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/auth/mfa/enroll', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (isSupabaseConfigured()) {
+      try {
+        const secret = generateTotpSecret();
+        await sbBeginMfaEnrollment(req.user!.id, secret);
+        res.json({
+          secret,
+          otpauthUri: buildOtpAuthUri(secret, req.user!.email, 'Gavalter AI'),
+        });
+      } catch (err) {
+        res.status(503).json({ error: err instanceof Error ? err.message : 'Could not start MFA enrollment.' });
+      }
+      return;
+    }
     const state = loadStore();
     const user = state.users.find((u) => u.id === req.user!.id);
     if (!user) {
@@ -891,49 +933,90 @@ export function registerOsRoutes(app: Express): void {
       });
       return;
     }
-    const secret = generateTotpSecret();
-    user.mfaPendingSecret = secret;
-    saveStore(state);
-    res.json({
-      secret,
-      otpauthUri: buildOtpAuthUri(secret, user.email, 'Gavalter AI'),
-    });
+    try {
+      const secret = generateTotpSecret();
+      user.mfaPendingSecret = encryptMfaSecret(secret);
+      saveStore(state);
+      res.json({
+        secret,
+        otpauthUri: buildOtpAuthUri(secret, user.email, 'Gavalter AI'),
+      });
+    } catch (err) {
+      res.status(503).json({
+        error: err instanceof Error ? err.message : 'Could not securely store MFA enrollment.',
+      });
+    }
   });
 
-  app.post('/api/auth/mfa/verify-enroll', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/auth/mfa/verify-enroll', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (!checkMfaAttempt(req)) {
+      res.status(429).json({ error: 'Too many MFA attempts. Wait 15 minutes and try again.' });
+      return;
+    }
     const code = txt(req.body?.code, 16);
+    if (isSupabaseConfigured()) {
+      try {
+        const recoveryCodes = await sbCompleteMfaEnrollment(req.user!.id, code);
+        res.json({ enabled: true, recoveryCodes });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Could not verify MFA enrollment.' });
+      }
+      return;
+    }
     const state = loadStore();
     const user = state.users.find((u) => u.id === req.user!.id);
     if (!user || !user.mfaPendingSecret) {
       res.status(400).json({ error: 'No pending MFA enrollment found. Start enrollment first.' });
       return;
     }
-    if (!verifyTotpToken(user.mfaPendingSecret, code)) {
-      res.status(400).json({ error: 'Invalid 6-digit authenticator code. Check device time and try again.' });
-      return;
+    try {
+      if (!verifyTotpToken(decryptMfaSecret(user.mfaPendingSecret), code)) {
+        res.status(400).json({ error: 'Invalid 6-digit authenticator code. Check device time and try again.' });
+        return;
+      }
+      const recoveryCodes = generateRecoveryCodes(8);
+      user.mfaSecret = user.mfaPendingSecret;
+      user.mfaPendingSecret = undefined;
+      user.mfaEnabled = true;
+      user.mfaVerifiedAt = new Date().toISOString();
+      user.mfaRecoveryHashes = recoveryCodes.map(hashRecoveryCode);
+      appendAudit(state, {
+        actorId: user.id,
+        actorName: user.name,
+        actorRole: user.role,
+        action: 'mfa_enabled',
+        entityType: 'security',
+        entityId: user.id,
+        details: `Enabled TOTP authenticator 2FA for ${user.email}`,
+      });
+      saveStore(state);
+      res.json({ enabled: true, recoveryCodes });
+    } catch (err) {
+      res.status(503).json({
+        error: err instanceof Error ? err.message : 'Could not verify MFA enrollment.',
+      });
     }
-    const recoveryCodes = generateRecoveryCodes(8);
-    user.mfaSecret = user.mfaPendingSecret;
-    user.mfaPendingSecret = undefined;
-    user.mfaEnabled = true;
-    user.mfaVerifiedAt = new Date().toISOString();
-    user.mfaRecoveryHashes = recoveryCodes.map(hashRecoveryCode);
-    appendAudit(state, {
-      actorId: user.id,
-      actorName: user.name,
-      actorRole: user.role,
-      action: 'mfa_enabled',
-      entityType: 'security',
-      entityId: user.id,
-      details: `Enabled TOTP authenticator 2FA for ${user.email}`,
-    });
-    saveStore(state);
-    res.json({ enabled: true, recoveryCodes });
   });
 
   app.post('/api/auth/mfa/challenge', (req, res: Response) => {
+    if (!checkMfaAttempt(req)) {
+      res.status(429).json({ error: 'Too many MFA attempts. Wait 15 minutes and try again.' });
+      return;
+    }
     const pendingToken = txt(req.body?.mfaToken, 1024);
     const code = txt(req.body?.code, 32);
+    if (isSupabaseConfigured()) {
+      void sbCompleteMfaChallenge(pendingToken, code).then((result) => {
+        if (!result) {
+          res.status(401).json({ error: 'Incorrect or expired authenticator/recovery code. Sign in again if the challenge expired.' });
+          return;
+        }
+        res.json({ token: result.token, user: result.user });
+      }).catch((err: unknown) => {
+        res.status(503).json({ error: err instanceof Error ? err.message : 'MFA verification is unavailable.' });
+      });
+      return;
+    }
     const pendingUser = verifyMfaPendingToken(pendingToken);
     if (!pendingUser) {
       res.status(401).json({ error: 'MFA challenge expired. Please sign in again.' });
@@ -946,7 +1029,13 @@ export function registerOsRoutes(app: Express): void {
       return;
     }
 
-    let ok = verifyTotpToken(user.mfaSecret, code);
+    let ok = false;
+    try {
+      ok = verifyTotpToken(decryptMfaSecret(user.mfaSecret), code);
+    } catch {
+      res.status(503).json({ error: 'MFA verification is unavailable. Contact the workspace administrator.' });
+      return;
+    }
     let usedRecovery = false;
     if (!ok && Array.isArray(user.mfaRecoveryHashes)) {
       const candidateHash = hashRecoveryCode(code);
@@ -959,6 +1048,10 @@ export function registerOsRoutes(app: Express): void {
     }
     if (!ok) {
       res.status(401).json({ error: 'Incorrect authenticator or recovery code.' });
+      return;
+    }
+    if (!consumeMfaPendingToken(pendingToken)) {
+      res.status(401).json({ error: 'This MFA challenge was already used. Sign in again.' });
       return;
     }
     user.mfaVerifiedAt = new Date().toISOString();
@@ -979,7 +1072,11 @@ export function registerOsRoutes(app: Express): void {
     res.json({ token, user: publicUser });
   });
 
-  app.post('/api/auth/mfa/disable', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/auth/mfa/disable', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (isSupabaseConfigured()) {
+      res.status(403).json({ error: 'MFA is mandatory for Supabase administrator accounts.' });
+      return;
+    }
     const code = txt(req.body?.code, 32);
     const state = loadStore();
     const user = state.users.find((u) => u.id === req.user!.id);
@@ -987,13 +1084,20 @@ export function registerOsRoutes(app: Express): void {
       res.status(400).json({ error: 'MFA is not enabled on this account.' });
       return;
     }
-    if (user.role === 'super_admin' && state.securityPolicy.requireMfaForSuperAdmin) {
+    if (isAdminRole(user.role) && state.securityPolicy.requireMfaForSuperAdmin) {
       res.status(403).json({
         error: 'Mandatory MFA policy is active for Super Admin accounts. Update policy first if changing devices.',
       });
       return;
     }
-    if (!verifyTotpToken(user.mfaSecret, code)) {
+    let validCode = false;
+    try {
+      validCode = verifyTotpToken(decryptMfaSecret(user.mfaSecret), code);
+    } catch {
+      res.status(503).json({ error: 'MFA verification is unavailable. Contact the workspace administrator.' });
+      return;
+    }
+    if (!validCode) {
       res.status(400).json({ error: 'Enter your current 6-digit code to disable MFA.' });
       return;
     }
@@ -1038,7 +1142,13 @@ export function registerOsRoutes(app: Express): void {
       state.sheetSync.spreadsheetTitle = txt(req.body.spreadsheetTitle, 120) || 'GAVALTER AI Master Sync';
     }
     if (req.body?.autoSyncEnabled !== undefined) {
-      state.sheetSync.autoSyncEnabled = Boolean(req.body.autoSyncEnabled);
+      if (req.body.autoSyncEnabled === true) {
+        res.status(501).json({
+          error: 'Background Sheets sync is not configured. Current Google authorization is an in-memory user token and cannot run unattended.',
+        });
+        return;
+      }
+      state.sheetSync.autoSyncEnabled = false;
     }
     appendAudit(state, {
       actorId: req.user!.id,

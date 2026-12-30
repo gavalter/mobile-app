@@ -14,6 +14,11 @@ import {
 } from './server/store.ts';
 import {
   hashPassword,
+  encryptMfaSecret,
+  isEncryptedMfaSecret,
+  isAdminRole,
+  migrateLegacyMfaSecrets,
+  revokeSessionToken,
   requireAdmin,
   requireAuth,
   signMfaPendingToken,
@@ -35,6 +40,7 @@ import {
   sbListLeads,
   sbListProducts,
   sbLogin,
+  sbLogout,
   sbNeedsSetup,
   sbOrdersTotals,
   sbRecentActivity,
@@ -351,6 +357,41 @@ function checkAuthRateLimit(req: Request, res: Response): boolean {
 }
 
 async function startServer() {
+  const isProduction = process.env.NODE_ENV === 'production';
+  const sessionSecret = process.env.SESSION_SECRET?.trim() || '';
+  const encryptionKey = process.env.MFA_ENCRYPTION_KEY?.trim() || '';
+  if (isProduction && sessionSecret.length < 32) {
+    throw new Error('Production requires SESSION_SECRET with at least 32 characters.');
+  }
+  if (isProduction && getEnvAdminPasscode()) {
+    throw new Error('Production cannot use ADMIN_PASSCODE because that account cannot complete TOTP enrollment. Use a stored workspace administrator.');
+  }
+  if (isProduction && !encryptionKey) {
+    throw new Error('Production requires MFA_ENCRYPTION_KEY for encrypted authenticator secrets.');
+  }
+  const store = loadStore();
+  if (!store.securityPolicy.requireMfaForSuperAdmin) {
+    store.securityPolicy.requireMfaForSuperAdmin = true;
+    store.securityPolicy.updatedAt = new Date().toISOString();
+    saveStore(store);
+  }
+  if (store.sheetSync.autoSyncEnabled) {
+    store.sheetSync.autoSyncEnabled = false;
+    saveStore(store);
+  }
+  const hasLegacyMfaSecret = store.users.some(
+    (user) =>
+      (user.mfaSecret && !isEncryptedMfaSecret(user.mfaSecret)) ||
+      (user.mfaPendingSecret && !isEncryptedMfaSecret(user.mfaPendingSecret))
+  );
+  if (hasLegacyMfaSecret && !encryptionKey) {
+    throw new Error('Existing plaintext MFA secrets must be migrated; configure MFA_ENCRYPTION_KEY before startup.');
+  }
+  if (encryptionKey) {
+    encryptMfaSecret('startup-validation');
+    if (migrateLegacyMfaSecrets(store.users)) saveStore(store);
+  }
+
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -486,7 +527,11 @@ async function startServer() {
 
     const publicUser = toPublicUser(userRecord);
     const token = signToken(publicUser);
-    res.status(201).json({ token, user: publicUser });
+    res.status(201).json({
+      token,
+      user: publicUser,
+      mfaSetupRequired: isAdminRole(publicUser.role) && state.securityPolicy.requireMfaForSuperAdmin,
+    });
   });
 
   app.post('/api/auth/login', async (req: Request, res: Response) => {
@@ -508,8 +553,13 @@ async function startServer() {
         }
         res.json(result);
         return;
-      } catch {
-        res.status(503).json({ error: 'Authentication service temporarily unavailable.' });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : '';
+        res.status(503).json({
+          error: message.includes('Supabase MFA storage')
+            ? message
+            : 'Authentication service temporarily unavailable.',
+        });
         return;
       }
     }
@@ -550,7 +600,7 @@ async function startServer() {
     const publicUser = toPublicUser(found);
     if (found.mfaEnabled && found.mfaSecret) {
       const mfaToken = signMfaPendingToken(publicUser);
-      res.json({ mfaRequired: true, mfaToken, user: publicUser });
+      res.json({ mfaRequired: true, mfaSetupRequired: false, mfaToken, user: publicUser });
       return;
     }
 
@@ -565,7 +615,12 @@ async function startServer() {
       details: 'Signed in',
     });
     saveStore(state);
-    res.json({ token, user: publicUser });
+    res.json({
+      token,
+      user: publicUser,
+      mfaSetupRequired:
+        isAdminRole(publicUser.role) && state.securityPolicy.requireMfaForSuperAdmin,
+    });
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -574,6 +629,7 @@ async function startServer() {
 
   app.post('/api/auth/logout', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (isSupabaseConfigured() && req.user) {
+      if (req.accessToken) await sbLogout(req.accessToken);
       await sbAppendAudit({
         actorId: req.user.id,
         actorRole: req.user.role,
@@ -586,6 +642,7 @@ async function startServer() {
       return;
     }
     const state = loadStore();
+    if (req.accessToken) revokeSessionToken(req.accessToken);
     if (req.user) {
       appendAudit(state, {
         actorId: req.user.id,

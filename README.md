@@ -11,7 +11,8 @@ Requirements: Bun and Node.js 20.19+ or 22.12+.
 ```sh
 bun install --frozen-lockfile
 cp .env.example .env
-# Set the required credentials and service configuration in .env.
+# Set required credentials in .env. Generate MFA_ENCRYPTION_KEY and
+# SESSION_SECRET with `openssl rand -hex 32`.
 bun run build
 bun start
 ```
@@ -58,3 +59,21 @@ docker run --name gavalter-ai-api --env-file .env -p 3000:3000 gavalter-ai-api
 
 Use persistent shared Supabase storage for business-wide data; the local JSON
 store is not a multi-device database.
+
+Apply `supabase/schema.sql` and then the SQL files in `supabase/migrations/` to
+the existing project before deploying. The supplied Supabase project URL is
+set in `.env.example`; an anon/publishable key and server-only service-role key
+are still needed to verify the project. Production also requires a private
+`MFA_ENCRYPTION_KEY` and `SESSION_SECRET`.
+
+To enroll Authy, sign in with the administrator account, open **Integrations →
+Security**, choose **Set up Authenticator 2FA**, add the displayed Base32 key
+to Authy as a time-based six-digit token, and verify the current code. The key
+is shown for manual entry; QR display is not implemented. Save the one-time
+recovery codes outside the device. Administrator MFA is mandatory; re-enroll
+from the same screen when replacing an authenticator.
+
+Automatic Sheets sync is not available yet. The current OAuth token is held in
+the signed-in client session and supports explicit **Sync Now** only. The API
+rejects enabling unattended sync instead of showing an unsupported setting as
+active.

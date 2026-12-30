@@ -36,6 +36,9 @@ jobs:
       - name: Check TypeScript
         run: bun run lint
 
+      - name: Test TOTP and MFA storage
+        run: bun run test
+
       - name: Build installable debug APK
         run: bun run android:build
         env:

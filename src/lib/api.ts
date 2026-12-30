@@ -49,6 +49,7 @@ export interface AuthSuccessResponse {
   token?: string;
   user: AuthUser;
   mfaRequired?: boolean;
+  mfaSetupRequired?: boolean;
   mfaToken?: string;
 }
 
@@ -101,10 +102,20 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.Authorization = `Bearer ${inMemoryToken}`;
   }
 
-  const res = await fetch(`${getApiBaseUrl()}${path}`, {
-    ...options,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${getApiBaseUrl()}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch (err) {
+    if (err instanceof TypeError) {
+      throw new Error(
+        `Cannot reach the GAVALTER API${getApiBaseUrl() ? ` at ${getApiBaseUrl()}` : ''}. Check the HTTPS address and network connection.`
+      );
+    }
+    throw err;
+  }
 
   const contentType = res.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await res.json() : null;
@@ -112,6 +123,10 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   if (!res.ok) {
     const message = data && typeof data.error === 'string' ? data.error : `Request failed (${res.status})`;
     throw new Error(message);
+  }
+
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('The API returned an empty or invalid response. Check the API address and try again.');
   }
 
   return data as T;

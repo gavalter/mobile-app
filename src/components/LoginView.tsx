@@ -11,7 +11,7 @@ interface LoginViewProps {
   needsSetup: boolean;
   adminEmailHint?: string;
   startupError?: string | null;
-  onAuthenticated: (user: AuthUser) => void;
+  onAuthenticated: (user: AuthUser, mfaSetupRequired?: boolean) => void;
 }
 
 export function LoginView({ needsSetup, adminEmailHint, startupError, onAuthenticated }: LoginViewProps) {
@@ -58,6 +58,9 @@ export function LoginView({ needsSetup, adminEmailHint, startupError, onAuthenti
     try {
       if (mfaToken) {
         const verified = await api.mfaChallenge(mfaToken, mfaCode.trim());
+        if (!verified.token || !verified.user || typeof verified.user.id !== 'string') {
+          throw new Error('The API returned an incomplete MFA response. Sign in again.');
+        }
         setAuthToken(verified.token);
         onAuthenticated(verified.user);
         return;
@@ -65,15 +68,19 @@ export function LoginView({ needsSetup, adminEmailHint, startupError, onAuthenti
       const result = needsSetup
         ? await api.setupAdmin({ name: name.trim(), email: email.trim(), password })
         : await api.login({ email: email.trim(), password });
+      if (!result.user || typeof result.user.id !== 'string') {
+        throw new Error('The API returned an incomplete sign-in response. Try again or contact the administrator.');
+      }
       if (result.mfaRequired && result.mfaToken) {
         setMfaToken(result.mfaToken);
         setMfaCode('');
         return;
       }
-      if (result.token) {
-        setAuthToken(result.token);
+      if (!result.token) {
+        throw new Error('The API did not return a valid sign-in session. Try again.');
       }
-      onAuthenticated(result.user);
+      setAuthToken(result.token);
+      onAuthenticated(result.user, result.mfaSetupRequired);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to sign in right now.');
     } finally {

@@ -35,6 +35,7 @@ export default function App() {
   const [authStatusError, setAuthStatusError] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [activePage, setActivePage] = useState<AppPage>('overview');
+  const [mustSetupMfa, setMustSetupMfa] = useState(false);
 
   const [overview, setOverview] = useState<OverviewSummary | null>(null);
   const [leads, setLeads] = useState<Lead[]>([]);
@@ -158,10 +159,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (user) {
+    if (user && !mustSetupMfa) {
       void refreshWorkspace();
     }
-  }, [user, refreshWorkspace]);
+  }, [user, mustSetupMfa, refreshWorkspace]);
 
   useEffect(() => {
     const onOnline = () => {
@@ -179,10 +180,11 @@ export default function App() {
     };
   }, [user, replayOfflineQueue, refreshWorkspace]);
 
-  const handleAuthenticated = (authenticatedUser: AuthUser) => {
+  const handleAuthenticated = (authenticatedUser: AuthUser, mfaSetupRequired = false) => {
     setNeedsSetup(false);
     setUser(authenticatedUser);
-    setActivePage('overview');
+    setMustSetupMfa(mfaSetupRequired);
+    setActivePage(mfaSetupRequired ? 'integrations' : 'overview');
   };
 
   const handleLogout = async () => {
@@ -195,6 +197,7 @@ export default function App() {
     await clearAllOfflineData();
     setPendingQueueCount(0);
     setUser(null);
+    setMustSetupMfa(false);
     setOverview(null);
     setLeads([]);
     setPendingApprovalsCount(0);
@@ -257,7 +260,7 @@ export default function App() {
     <AppShell
       user={user}
       activePage={activePage}
-      onNavigate={setActivePage}
+      onNavigate={(page) => setActivePage(mustSetupMfa ? 'integrations' : page)}
       onLogout={() => void handleLogout()}
       onOpenAssistant={() => setAssistantOpen(true)}
       pendingApprovalsCount={pendingApprovalsCount}
@@ -331,6 +334,15 @@ export default function App() {
           user={user}
           onRetryQueue={replayOfflineQueue}
           onQueueChanged={refreshQueueCount}
+          initialTab={mustSetupMfa ? 'security' : undefined}
+          onMfaEnabled={
+            mustSetupMfa
+              ? () => {
+                  setMustSetupMfa(false);
+                  setActivePage('overview');
+                }
+              : undefined
+          }
         />
       ) : activePage === 'analytics' ? (
         <AnalyticsPage />

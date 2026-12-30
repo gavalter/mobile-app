@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from 'react';
 import { motion } from 'framer-motion';
-import { Eye, EyeOff, ArrowRight, ShieldCheck } from 'lucide-react';
-import { api, setAuthToken } from '../lib/api';
+import { Capacitor } from '@capacitor/core';
+import { Eye, EyeOff, ArrowRight, ShieldCheck, Server } from 'lucide-react';
+import { api, getApiBaseUrl, saveApiBaseUrl, setAuthToken } from '../lib/api';
 import type { AuthUser } from '../types';
 import { BrandMark } from './BrandMark';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -24,6 +25,19 @@ export function LoginView({ needsSetup, adminEmailHint, startupError, onAuthenti
   const [imgFailed, setImgFailed] = useState(false);
   const [mfaToken, setMfaToken] = useState<string | null>(null);
   const [mfaCode, setMfaCode] = useState('');
+  const [apiBaseUrl, setApiBaseUrl] = useState(getApiBaseUrl());
+  const isNativeApp = Capacitor.isNativePlatform();
+
+  const saveServerAddress = (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      saveApiBaseUrl(apiBaseUrl);
+      window.location.reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Enter a valid API server address.');
+    }
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -141,6 +155,33 @@ export function LoginView({ needsSetup, adminEmailHint, startupError, onAuthenti
                   ? 'Create the first Super Admin login for Gavalter AI. Once saved, setup locks automatically.'
                   : 'Enter your work email and password to access your GAVALTER operating system.'}
             </p>
+
+            {isNativeApp && (
+              <form onSubmit={saveServerAddress} className="mt-5 space-y-2 rounded-xl border border-[#1E283A] bg-[#0A0D12] p-3">
+                <label htmlFor="api-server-url" className="flex items-center gap-2 text-xs font-semibold text-[#C7D0DE]">
+                  <Server className="h-4 w-4 text-[#2E8BFF]" />
+                  Business API HTTPS address
+                </label>
+                <input
+                  id="api-server-url"
+                  type="url"
+                  required
+                  inputMode="url"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  value={apiBaseUrl}
+                  onChange={(e) => setApiBaseUrl(e.target.value)}
+                  placeholder="https://api.your-domain.com"
+                  className="w-full rounded-lg border border-[#1E283A] bg-[#111620] px-3 py-2.5 text-sm text-[#F3EDE0] placeholder:text-[#5C6980] focus:border-[#2E8BFF] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="min-h-[40px] w-full rounded-lg border border-[#233046] bg-[#161D2B] px-3 text-xs font-semibold text-[#F3EDE0] hover:border-[#2E8BFF]/60"
+                >
+                  Save API address
+                </button>
+              </form>
+            )}
 
             {(error || startupError) && (
               <div

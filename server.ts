@@ -354,6 +354,25 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
+  const allowedOrigins = new Set(
+    ['https://localhost', 'capacitor://localhost', process.env.APP_URL, ...(process.env.APP_ORIGINS || '').split(',')]
+      .map((origin) => origin?.trim())
+      .filter((origin): origin is string => Boolean(origin))
+  );
+  app.use((req: Request, res: Response, next) => {
+    const origin = req.get('Origin');
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    }
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {

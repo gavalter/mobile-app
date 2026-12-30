@@ -59,6 +59,30 @@ export interface SecurityPolicy {
 }
 
 let inMemoryToken: string | null = null;
+const API_BASE_URL_KEY = 'gavalter.apiBaseUrl';
+
+export function getApiBaseUrl(): string {
+  if (typeof window !== 'undefined') {
+    const savedUrl = window.localStorage.getItem(API_BASE_URL_KEY)?.trim();
+    if (savedUrl) return savedUrl.replace(/\/+$/, '');
+  }
+  return import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, '') ?? '';
+}
+
+export function saveApiBaseUrl(value: string): void {
+  const parsed = new URL(value.trim());
+  const isLocalDevelopment =
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+  if (parsed.protocol !== 'https:' && !isLocalDevelopment) {
+    throw new Error('Use an HTTPS API address. HTTP is allowed only for localhost development.');
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('Enter only the API server origin, without credentials, query, or fragment.');
+  }
+  const baseUrl = parsed.toString().replace(/\/+$/, '');
+  window.localStorage.setItem(API_BASE_URL_KEY, baseUrl);
+}
 
 export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
@@ -77,7 +101,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.Authorization = `Bearer ${inMemoryToken}`;
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(`${getApiBaseUrl()}${path}`, {
     ...options,
     headers,
   });

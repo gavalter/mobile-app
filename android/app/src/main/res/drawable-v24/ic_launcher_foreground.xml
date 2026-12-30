@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#C6F135"
+        android:pathData="
+            M35.4,22.8h8v8h-8z M45.2,22.8h8v8h-8z M55.1,22.8h8v8h-8z M65.8,22.8h8v8h-8z
+            M25.3,32.9h8v8h-8z M35.4,32.9h8v8h-8z M65.8,32.9h8v8h-8z M76.1,32.9h8v8h-8z
+            M25.3,43h8v8h-8z M35.4,43h8v8h-8z
+            M25.3,53.1h8v8h-8z M35.4,53.1h8v8h-8z M50.6,53.1h8v8h-8z M60.8,53.1h8v8h-8z M71,53.1h8v8h-8z
+            M25.3,63.3h8v8h-8z M35.4,63.3h8v8h-8z M65.8,63.3h8v8h-8z M76.1,63.3h8v8h-8z
+            M25.3,73.4h8v8h-8z M35.4,73.4h8v8h-8z M65.8,73.4h8v8h-8z M76.1,73.4h8v8h-8z
+            M35.4,83.5h8v8h-8z M45.2,83.5h8v8h-8z M55.1,83.5h8v8h-8z M65.8,83.5h8v8h-8z" />
+</vector>

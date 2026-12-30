@@ -34,7 +34,7 @@ export function ProductsPage({ user, onRefreshOverview, onApprovalQueued }: Prod
   const [verification, setVerification] = useState<SupplierVerificationStatus>('unverified');
   const [notes, setNotes] = useState('');
 
-  const isAdmin = user.role === 'admin';
+  const isAdmin = user.role === 'admin' || user.role === 'super_admin';
 
   const load = async () => {
     setLoading(true);

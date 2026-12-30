@@ -77,7 +77,7 @@ export function OrdersPage({ user, leads, onRefreshOverview, onApprovalQueued }:
   const [deliveryStatus, setDeliveryStatus] = useState<DeliveryStatus>('pending');
   const [orderStatus, setOrderStatus] = useState<OrderStatus>('awaiting_payment');
 
-  const isAdmin = user.role === 'admin';
+  const isAdmin = user.role === 'admin' || user.role === 'super_admin';
 
   const load = async () => {
     setLoading(true);

@@ -1,3 +1,4 @@
+import { resolveApiUrl } from './apiConfig';
 import type {
   AiChatRequest,
   AiConnectionTestReport,
@@ -77,7 +78,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.Authorization = `Bearer ${inMemoryToken}`;
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(resolveApiUrl(path), {
     ...options,
     headers,
   });
@@ -462,4 +463,6 @@ export const api = {
       method,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     }),
+
+  exportBackupJson: () => request<Record<string, unknown>>('/api/backup/export'),
 };

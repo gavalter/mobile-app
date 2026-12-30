@@ -457,3 +457,54 @@ drop policy if exists "sheet_sync_select_admin" on public.sheet_sync_log;
 drop policy if exists "sheet_sync_insert_admin" on public.sheet_sync_log;
 create policy "sheet_sync_select_admin" on public.sheet_sync_log for select using (public.is_admin());
 create policy "sheet_sync_insert_admin" on public.sheet_sync_log for insert with check (public.is_admin());
+
+-- --- Master Completion Upgrade: Inventory, Customer FK, Security Policy & Sheet Config ---
+alter table public.products add column if not exists stock_qty integer not null default 0 check (stock_qty >= 0);
+alter table public.products add column if not exists low_stock_threshold integer not null default 2 check (low_stock_threshold >= 0);
+alter table public.orders add column if not exists customer_id uuid references public.customers(id) on delete set null;
+
+create table if not exists public.business_security_policy (
+  id text primary key default 'default',
+  require_mfa_for_super_admin boolean not null default true,
+  session_timeout_minutes integer not null default 10080 check (session_timeout_minutes >= 15),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.sheet_sync_config (
+  id text primary key default 'default',
+  spreadsheet_id text not null default '',
+  spreadsheet_title text not null default 'GAVALTER AI Master Sync',
+  spreadsheet_url text not null default '',
+  auto_sync_enabled boolean not null default false,
+  last_synced_at timestamptz,
+  last_test_at timestamptz,
+  last_test_ok boolean not null default false,
+  last_error text not null default '',
+  tab_counts jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.business_security_policy enable row level security;
+alter table public.sheet_sync_config enable row level security;
+
+drop policy if exists "sec_policy_select_team" on public.business_security_policy;
+drop policy if exists "sec_policy_modify_super_admin" on public.business_security_policy;
+create policy "sec_policy_select_team" on public.business_security_policy for select using (auth.uid() is not null);
+create policy "sec_policy_modify_super_admin" on public.business_security_policy for all using (public.is_super_admin()) with check (public.is_super_admin());
+
+drop policy if exists "sheet_cfg_select_admin" on public.sheet_sync_config;
+drop policy if exists "sheet_cfg_modify_admin" on public.sheet_sync_config;
+create policy "sheet_cfg_select_admin" on public.sheet_sync_config for select using (public.is_admin());
+create policy "sheet_cfg_modify_admin" on public.sheet_sync_config for all using (public.is_admin()) with check (public.is_admin());
+
+-- Helpful indexes for end-to-end traceability & fast sync queries
+create index if not exists idx_leads_updated_at on public.leads(updated_at desc);
+create index if not exists idx_lead_logs_lead_id on public.lead_logs(lead_id);
+create index if not exists idx_customers_lead_id on public.customers(lead_id);
+create index if not exists idx_orders_lead_id on public.orders(lead_id);
+create index if not exists idx_orders_customer_id on public.orders(customer_id);
+create index if not exists idx_expenses_order_id on public.expenses(order_id);
+create index if not exists idx_warranty_order_id on public.warranty_claims(order_id);
+create index if not exists idx_warranty_customer_id on public.warranty_claims(customer_id);
+create index if not exists idx_audit_created_at on public.audit_log(created_at desc);
+

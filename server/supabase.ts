@@ -31,7 +31,7 @@ export function isValidSupabaseApiUrl(raw: string): boolean {
 export function isSupabaseConfigured(): boolean {
   const url = getEnv('SUPABASE_URL');
   const anon = getEnv('SUPABASE_ANON_KEY');
-  const service = getEnv('SUPABASE_SERVICE_ROLE_KEY');
+  const service = getEnv('SUPABASE_SERVICE_ROLE_KEY') || getEnv('SUPABASE_SECRET_KEY');
   return Boolean(isValidSupabaseApiUrl(url) && anon && service);
 }
 
@@ -45,7 +45,7 @@ function getClients(): { admin: SupabaseClient; anon: SupabaseClient } | null {
   if (!isSupabaseConfigured()) return null;
   const url = getEnv('SUPABASE_URL').replace(/\/+$/, '');
   const anonKey = getEnv('SUPABASE_ANON_KEY');
-  const serviceKey = getEnv('SUPABASE_SERVICE_ROLE_KEY');
+  const serviceKey = getEnv('SUPABASE_SERVICE_ROLE_KEY') || getEnv('SUPABASE_SECRET_KEY');
 
   if (adminClient && anonClient && cachedUrl === url && cachedAnon === anonKey && cachedService === serviceKey) {
     return { admin: adminClient, anon: anonClient };
@@ -368,13 +368,13 @@ export async function sbSetupAdmin(input: {
       id: created.user.id,
       full_name: input.name,
       email: input.email,
-      role: 'admin',
+      role: 'super_admin',
     })
     .select()
     .single();
   if (profileError || !profile) {
     console.error('Supabase profile insert failed:', profileError?.message);
-    throw new Error('Failed to create admin profile');
+    throw new Error('Failed to create owner profile');
   }
 
   const { data: sessionData, error: signInError } = await anon.auth.signInWithPassword({
@@ -382,16 +382,16 @@ export async function sbSetupAdmin(input: {
     password: input.password,
   });
   if (signInError || !sessionData.session) {
-    throw new Error('Admin account created, please sign in now.');
+    throw new Error('Owner account created, please sign in now.');
   }
 
   await sbAppendAudit({
     actorId: created.user.id,
-    actorRole: 'admin',
+    actorRole: 'super_admin',
     action: 'admin_setup',
     entityType: 'user',
     entityId: created.user.id,
-    details: `Initial admin account claimed for ${input.email}`,
+    details: `Initial super admin account claimed for ${input.email}`,
   });
 
   return {
@@ -1106,7 +1106,7 @@ export async function sbGetAuthorizedSnapshotForUser(
   }
 
   let recentAudit: AuthorizedWorkspaceSnapshot['recentAudit'];
-  if (user.role === 'admin') {
+  if (user.role === 'admin' || user.role === 'super_admin') {
     const auditRes = await userClient
       .from('audit_log')
       .select('action, entity_type, details, created_at')
@@ -1200,7 +1200,7 @@ export async function sbTestUserScopedAccess(
     const [productsRes, leadsRes, auditRes] = await Promise.all([
       userClient.from('products').select('id', { count: 'exact', head: true }),
       userClient.from('leads').select('id', { count: 'exact', head: true }),
-      user.role === 'admin'
+      user.role === 'admin' || user.role === 'super_admin'
         ? userClient.from('audit_log').select('id', { count: 'exact', head: true })
         : Promise.resolve({ error: null, count: null }),
     ]);
@@ -1217,7 +1217,7 @@ export async function sbTestUserScopedAccess(
       `products=${productsRes.count ?? 0}`,
       `leads=${leadsRes.count ?? 0}`,
     ];
-    if (user.role === 'admin' && !auditRes.error) {
+    if ((user.role === 'admin' || user.role === 'super_admin') && !auditRes.error) {
       parts.push(`audit_log=${auditRes.count ?? 0}`);
     }
     return {

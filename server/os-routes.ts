@@ -8,6 +8,8 @@ import {
 } from './store.ts';
 import {
   buildOtpAuthUri,
+  decryptMfaSecret,
+  encryptMfaSecret,
   generateRecoveryCodes,
   generateTotpSecret,
   hashRecoveryCode,
@@ -22,6 +24,27 @@ import {
   verifyTotpToken,
   type AuthenticatedRequest,
 } from './auth.ts';
+import { isSupabaseConfigured } from './supabase.ts';
+import {
+  sbAppendSheetSyncLog,
+  sbCreateCustomer,
+  sbCreateExpense,
+  sbCreateSupplier,
+  sbCreateSupplierQuote,
+  sbCreateWarrantyClaim,
+  sbDeleteCustomer,
+  sbDeleteSupplier,
+  sbGetSecurityPolicy,
+  sbGetSheetSyncConfig,
+  sbListCustomers,
+  sbListExpenses,
+  sbListSupplierQuotes,
+  sbListSuppliers,
+  sbListWarrantyClaims,
+  sbSaveSecurityPolicy,
+  sbSaveSheetSyncConfig,
+  sbUpdateWarrantyClaim,
+} from './supabase-os.ts';
 import type {
   Customer,
   Expense,
@@ -386,20 +409,26 @@ async function syncTabUpsert(
 
 export function registerOsRoutes(app: Express): void {
   // --- CUSTOMERS ---
-  app.get('/api/customers', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/customers', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+    if (isSupabaseConfigured()) {
+      try {
+        res.json({ customers: await sbListCustomers() });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
     res.json({ customers: loadStore().customers });
   });
 
-  app.post('/api/customers', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/customers', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const companyName = txt(req.body?.companyName, 140);
     if (!companyName) {
       res.status(400).json({ error: 'Company name is required.' });
       return;
     }
-    const state = loadStore();
-    const now = new Date().toISOString();
-    const customer: Customer = {
-      id: `cus-${crypto.randomUUID()}`,
+    const payload = {
       leadId: txt(req.body?.leadId, 80) || null,
       companyName,
       contactName: txt(req.body?.contactName, 100),
@@ -409,6 +438,22 @@ export function registerOsRoutes(app: Express): void {
       industry: txt(req.body?.industry, 80),
       taxId: txt(req.body?.taxId, 60),
       notes: txt(req.body?.notes, 1000),
+    };
+    if (isSupabaseConfigured() && req.user) {
+      try {
+        const customer = await sbCreateCustomer(payload, req.user);
+        res.status(201).json({ customer });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
+    const state = loadStore();
+    const now = new Date().toISOString();
+    const customer: Customer = {
+      id: `cus-${crypto.randomUUID()}`,
+      ...payload,
       createdBy: req.user?.name || 'User',
       createdAt: now,
       updatedAt: now,
@@ -478,8 +523,22 @@ export function registerOsRoutes(app: Express): void {
     res.status(201).json({ customer });
   });
 
-  app.delete('/api/customers/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.delete('/api/customers/:id', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const id = txt(req.params.id, 80);
+    if (isSupabaseConfigured() && req.user) {
+      try {
+        const removed = await sbDeleteCustomer(id, req.user);
+        if (!removed) {
+          res.status(404).json({ error: 'Customer not found.' });
+          return;
+        }
+        res.json({ ok: true });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
     const state = loadStore();
     const idx = state.customers.findIndex((c) => c.id === id);
     if (idx === -1) {
@@ -501,11 +560,20 @@ export function registerOsRoutes(app: Express): void {
   });
 
   // --- SUPPLIERS ---
-  app.get('/api/suppliers', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/suppliers', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+    if (isSupabaseConfigured()) {
+      try {
+        res.json({ suppliers: await sbListSuppliers() });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
     res.json({ suppliers: loadStore().suppliers });
   });
 
-  app.post('/api/suppliers', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/suppliers', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const name = txt(req.body?.name, 140);
     if (!name) {
       res.status(400).json({ error: 'Supplier name is required.' });
@@ -515,9 +583,7 @@ export function registerOsRoutes(app: Express): void {
     const verification: SupplierVerificationStatus = (VALID_VERIFICATION as string[]).includes(rawVer)
       ? (rawVer as SupplierVerificationStatus)
       : 'unverified';
-    const now = new Date().toISOString();
-    const supplier: Supplier = {
-      id: `sup-${crypto.randomUUID()}`,
+    const payload = {
       name,
       contactPerson: txt(req.body?.contactPerson, 100),
       phone: txt(req.body?.phone, 40),
@@ -528,6 +594,21 @@ export function registerOsRoutes(app: Express): void {
       leadTimeDays: num(req.body?.leadTimeDays),
       verification,
       notes: txt(req.body?.notes, 1000),
+    };
+    if (isSupabaseConfigured() && req.user) {
+      try {
+        const supplier = await sbCreateSupplier(payload, req.user);
+        res.status(201).json({ supplier });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
+    const now = new Date().toISOString();
+    const supplier: Supplier = {
+      id: `sup-${crypto.randomUUID()}`,
+      ...payload,
       createdAt: now,
       updatedAt: now,
     };
@@ -546,8 +627,22 @@ export function registerOsRoutes(app: Express): void {
     res.status(201).json({ supplier });
   });
 
-  app.delete('/api/suppliers/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.delete('/api/suppliers/:id', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const id = txt(req.params.id, 80);
+    if (isSupabaseConfigured() && req.user) {
+      try {
+        const removed = await sbDeleteSupplier(id, req.user);
+        if (!removed) {
+          res.status(404).json({ error: 'Supplier not found.' });
+          return;
+        }
+        res.json({ ok: true });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
     const state = loadStore();
     const idx = state.suppliers.findIndex((s) => s.id === id);
     if (idx === -1) {
@@ -569,11 +664,20 @@ export function registerOsRoutes(app: Express): void {
   });
 
   // --- SUPPLIER QUOTES & PROCUREMENT ---
-  app.get('/api/supplier-quotes', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/supplier-quotes', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+    if (isSupabaseConfigured()) {
+      try {
+        res.json({ quotes: await sbListSupplierQuotes() });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
     res.json({ quotes: loadStore().supplierQuotes });
   });
 
-  app.post('/api/supplier-quotes', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/supplier-quotes', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const supplierName = txt(req.body?.supplierName, 140);
     const productName = txt(req.body?.productName, 140);
     if (!supplierName || !productName) {
@@ -589,6 +693,37 @@ export function registerOsRoutes(app: Express): void {
     const status: SupplierQuoteStatus = (VALID_SQ_STATUS as string[]).includes(rawStatus)
       ? (rawStatus as SupplierQuoteStatus)
       : 'received';
+
+    if (isSupabaseConfigured() && req.user) {
+      try {
+        const existing = await sbListSupplierQuotes();
+        const quote = await sbCreateSupplierQuote(
+          {
+            referenceNumber: `RFQ-${new Date().getFullYear()}-${String(existing.length + 1).padStart(4, '0')}`,
+            supplierId: txt(req.body?.supplierId, 80) || null,
+            supplierName,
+            productId: txt(req.body?.productId, 80) || null,
+            productName,
+            moq: Math.max(1, num(req.body?.moq) || 1),
+            unitCostUgx,
+            freightCostUgx,
+            customsTaxUgx,
+            localDeliveryUgx,
+            landedUnitCostUgx,
+            leadTimeDays: num(req.body?.leadTimeDays),
+            validUntil: txt(req.body?.validUntil, 40) || null,
+            status,
+            notes: txt(req.body?.notes, 1000),
+          },
+          req.user
+        );
+        res.status(201).json({ quote });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
 
     const state = loadStore();
     const now = new Date().toISOString();
@@ -628,11 +763,20 @@ export function registerOsRoutes(app: Express): void {
   });
 
   // --- EXPENSES & P&L ---
-  app.get('/api/expenses', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/expenses', requireAuth, requireAdmin, async (_req: AuthenticatedRequest, res: Response) => {
+    if (isSupabaseConfigured()) {
+      try {
+        res.json({ expenses: await sbListExpenses() });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
     res.json({ expenses: loadStore().expenses });
   });
 
-  app.post('/api/expenses', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/expenses', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const title = txt(req.body?.title, 160);
     const amountUgx = num(req.body?.amountUgx);
     if (!title || amountUgx <= 0) {
@@ -644,8 +788,7 @@ export function registerOsRoutes(app: Express): void {
       ? (rawCat as ExpenseCategory)
       : 'operations';
     const now = new Date().toISOString();
-    const expense: Expense = {
-      id: `exp-${crypto.randomUUID()}`,
+    const payload = {
       title,
       category,
       amountUgx,
@@ -655,6 +798,20 @@ export function registerOsRoutes(app: Express): void {
       reference: txt(req.body?.reference, 100),
       incurredDate: txt(req.body?.incurredDate, 40) || now,
       notes: txt(req.body?.notes, 1000),
+    };
+    if (isSupabaseConfigured() && req.user) {
+      try {
+        const expense = await sbCreateExpense(payload, req.user);
+        res.status(201).json({ expense });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
+    const expense: Expense = {
+      id: `exp-${crypto.randomUUID()}`,
+      ...payload,
       approvedBy: req.user?.name || 'Admin',
       createdBy: req.user?.name || 'Admin',
       createdAt: now,
@@ -729,11 +886,20 @@ export function registerOsRoutes(app: Express): void {
   });
 
   // --- WARRANTY, COMPLAINTS & AFTER-SALES ---
-  app.get('/api/warranty-claims', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/warranty-claims', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+    if (isSupabaseConfigured()) {
+      try {
+        res.json({ claims: await sbListWarrantyClaims() });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
     res.json({ claims: loadStore().warrantyClaims });
   });
 
-  app.post('/api/warranty-claims', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/warranty-claims', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const issueSummary = txt(req.body?.issueSummary, 1000);
     const customerName = txt(req.body?.customerName, 140);
     if (!issueSummary || !customerName) {
@@ -744,8 +910,36 @@ export function registerOsRoutes(app: Express): void {
     const type: WarrantyType = (VALID_WARRANTY_TYPE as string[]).includes(rawType)
       ? (rawType as WarrantyType)
       : 'warranty';
-    const state = loadStore();
     const now = new Date().toISOString();
+    if (isSupabaseConfigured() && req.user) {
+      try {
+        const existing = await sbListWarrantyClaims();
+        const claim = await sbCreateWarrantyClaim(
+          {
+            ticketNumber: `SR-${new Date().getFullYear()}-${String(existing.length + 1).padStart(4, '0')}`,
+            type,
+            status: 'open',
+            orderId: txt(req.body?.orderId, 80) || null,
+            customerId: txt(req.body?.customerId, 80) || null,
+            customerName,
+            productId: txt(req.body?.productId, 80) || null,
+            productName: txt(req.body?.productName, 140),
+            serialNumber: txt(req.body?.serialNumber, 100),
+            issueSummary,
+            resolutionNotes: txt(req.body?.resolutionNotes, 1000),
+            reportedAt: now,
+            resolvedAt: null,
+          },
+          req.user
+        );
+        res.status(201).json({ claim });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
+    const state = loadStore();
     const claim: WarrantyClaim = {
       id: `war-${crypto.randomUUID()}`,
       ticketNumber: `SR-${new Date().getFullYear()}-${String(state.warrantyClaims.length + 1).padStart(4, '0')}`,
@@ -778,23 +972,44 @@ export function registerOsRoutes(app: Express): void {
     res.status(201).json({ claim });
   });
 
-  app.patch('/api/warranty-claims/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.patch('/api/warranty-claims/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = txt(req.params.id, 80);
+    const patch: Partial<{ status: WarrantyStatus; resolutionNotes: string }> = {};
+    if (req.body?.status !== undefined) {
+      const s = txt(req.body.status, 24).toLowerCase();
+      if ((VALID_WARRANTY_STATUS as string[]).includes(s)) {
+        patch.status = s as WarrantyStatus;
+      }
+    }
+    if (req.body?.resolutionNotes !== undefined) {
+      patch.resolutionNotes = txt(req.body.resolutionNotes, 1000);
+    }
+    if (isSupabaseConfigured() && req.user) {
+      try {
+        const claim = await sbUpdateWarrantyClaim(id, patch, req.user);
+        if (!claim) {
+          res.status(404).json({ error: 'Warranty ticket not found.' });
+          return;
+        }
+        res.json({ claim });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
     const state = loadStore();
     const claim = state.warrantyClaims.find((w) => w.id === id);
     if (!claim) {
       res.status(404).json({ error: 'Warranty ticket not found.' });
       return;
     }
-    if (req.body?.status !== undefined) {
-      const s = txt(req.body.status, 24).toLowerCase();
-      if ((VALID_WARRANTY_STATUS as string[]).includes(s)) {
-        claim.status = s as WarrantyStatus;
-        if (s === 'resolved' || s === 'closed') claim.resolvedAt = new Date().toISOString();
-      }
+    if (patch.status !== undefined) {
+      claim.status = patch.status;
+      if (patch.status === 'resolved' || patch.status === 'closed') claim.resolvedAt = new Date().toISOString();
     }
-    if (req.body?.resolutionNotes !== undefined) {
-      claim.resolutionNotes = txt(req.body.resolutionNotes, 1000);
+    if (patch.resolutionNotes !== undefined) {
+      claim.resolutionNotes = patch.resolutionNotes;
     }
     claim.updatedAt = new Date().toISOString();
     appendAudit(state, {
@@ -843,18 +1058,43 @@ export function registerOsRoutes(app: Express): void {
   });
 
   // --- SECURITY POLICY & REAL TOTP MFA ---
-  app.get('/api/security/policy', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/security/policy', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+    if (isSupabaseConfigured()) {
+      try {
+        res.json({ policy: await sbGetSecurityPolicy() });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
     res.json({ policy: loadStore().securityPolicy });
   });
 
-  app.patch('/api/security/policy', requireAuth, requireSuperAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const state = loadStore();
+  app.patch('/api/security/policy', requireAuth, requireSuperAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const patch: Partial<{ requireMfaForSuperAdmin: boolean; sessionTimeoutMinutes: number }> = {};
     if (req.body?.requireMfaForSuperAdmin !== undefined) {
-      state.securityPolicy.requireMfaForSuperAdmin = Boolean(req.body.requireMfaForSuperAdmin);
+      patch.requireMfaForSuperAdmin = Boolean(req.body.requireMfaForSuperAdmin);
     }
     if (req.body?.sessionTimeoutMinutes !== undefined) {
-      const m = Math.max(15, Math.min(60 * 24 * 30, num(req.body.sessionTimeoutMinutes) || 60 * 24 * 7));
-      state.securityPolicy.sessionTimeoutMinutes = m;
+      patch.sessionTimeoutMinutes = Math.max(15, Math.min(60 * 24 * 30, num(req.body.sessionTimeoutMinutes) || 60 * 24 * 7));
+    }
+    if (isSupabaseConfigured()) {
+      try {
+        const policy = await sbSaveSecurityPolicy(patch);
+        res.json({ policy });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
+    const state = loadStore();
+    if (patch.requireMfaForSuperAdmin !== undefined) {
+      state.securityPolicy.requireMfaForSuperAdmin = patch.requireMfaForSuperAdmin;
+    }
+    if (patch.sessionTimeoutMinutes !== undefined) {
+      state.securityPolicy.sessionTimeoutMinutes = patch.sessionTimeoutMinutes;
     }
     state.securityPolicy.updatedAt = new Date().toISOString();
     appendAudit(state, {
@@ -892,7 +1132,7 @@ export function registerOsRoutes(app: Express): void {
       return;
     }
     const secret = generateTotpSecret();
-    user.mfaPendingSecret = secret;
+    user.mfaPendingSecret = encryptMfaSecret(secret);
     saveStore(state);
     res.json({
       secret,
@@ -904,16 +1144,17 @@ export function registerOsRoutes(app: Express): void {
     const code = txt(req.body?.code, 16);
     const state = loadStore();
     const user = state.users.find((u) => u.id === req.user!.id);
-    if (!user || !user.mfaPendingSecret) {
+    const pendingPlain = decryptMfaSecret(user?.mfaPendingSecret);
+    if (!user || !pendingPlain) {
       res.status(400).json({ error: 'No pending MFA enrollment found. Start enrollment first.' });
       return;
     }
-    if (!verifyTotpToken(user.mfaPendingSecret, code)) {
+    if (!verifyTotpToken(pendingPlain, code)) {
       res.status(400).json({ error: 'Invalid 6-digit authenticator code. Check device time and try again.' });
       return;
     }
     const recoveryCodes = generateRecoveryCodes(8);
-    user.mfaSecret = user.mfaPendingSecret;
+    user.mfaSecret = encryptMfaSecret(pendingPlain);
     user.mfaPendingSecret = undefined;
     user.mfaEnabled = true;
     user.mfaVerifiedAt = new Date().toISOString();
@@ -925,7 +1166,7 @@ export function registerOsRoutes(app: Express): void {
       action: 'mfa_enabled',
       entityType: 'security',
       entityId: user.id,
-      details: `Enabled TOTP authenticator 2FA for ${user.email}`,
+      details: `Enabled encrypted TOTP authenticator 2FA for ${user.email}`,
     });
     saveStore(state);
     res.json({ enabled: true, recoveryCodes });
@@ -941,12 +1182,13 @@ export function registerOsRoutes(app: Express): void {
     }
     const state = loadStore();
     const user = state.users.find((u) => u.id === pendingUser.id);
-    if (!user || !user.mfaEnabled || !user.mfaSecret) {
+    const secretPlain = decryptMfaSecret(user?.mfaSecret);
+    if (!user || !user.mfaEnabled || !secretPlain) {
       res.status(401).json({ error: 'Account MFA state invalid.' });
       return;
     }
 
-    let ok = verifyTotpToken(user.mfaSecret, code);
+    let ok = verifyTotpToken(secretPlain, code);
     let usedRecovery = false;
     if (!ok && Array.isArray(user.mfaRecoveryHashes)) {
       const candidateHash = hashRecoveryCode(code);
@@ -963,7 +1205,7 @@ export function registerOsRoutes(app: Express): void {
     }
     user.mfaVerifiedAt = new Date().toISOString();
     const publicUser = toPublicUser(user);
-    const token = signToken(publicUser);
+    const token = signToken(publicUser, state.securityPolicy?.sessionTimeoutMinutes || 60 * 24 * 7);
     appendAudit(state, {
       actorId: user.id,
       actorName: user.name,
@@ -983,7 +1225,8 @@ export function registerOsRoutes(app: Express): void {
     const code = txt(req.body?.code, 32);
     const state = loadStore();
     const user = state.users.find((u) => u.id === req.user!.id);
-    if (!user || !user.mfaEnabled || !user.mfaSecret) {
+    const secretPlain = decryptMfaSecret(user?.mfaSecret);
+    if (!user || !user.mfaEnabled || !secretPlain) {
       res.status(400).json({ error: 'MFA is not enabled on this account.' });
       return;
     }
@@ -993,7 +1236,7 @@ export function registerOsRoutes(app: Express): void {
       });
       return;
     }
-    if (!verifyTotpToken(user.mfaSecret, code)) {
+    if (!verifyTotpToken(secretPlain, code)) {
       res.status(400).json({ error: 'Enter your current 6-digit code to disable MFA.' });
       return;
     }
@@ -1013,16 +1256,80 @@ export function registerOsRoutes(app: Express): void {
     res.json({ enabled: false });
   });
 
+  // --- ADMIN BACKUP EXPORT (Sanitized: zero password hashes, MFA secrets, or recovery hashes) ---
+  app.get('/api/backup/export', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (isSupabaseConfigured()) {
+        const [customers, suppliers, supplierQuotes, expenses, warrantyClaims, securityPolicy, sheetSync] =
+          await Promise.all([
+            sbListCustomers(),
+            sbListSuppliers(),
+            sbListSupplierQuotes(),
+            sbListExpenses(),
+            sbListWarrantyClaims(),
+            sbGetSecurityPolicy(),
+            sbGetSheetSyncConfig(),
+          ]);
+        res.setHeader('Content-Disposition', `attachment; filename="gavalter-os-backup-${new Date().toISOString().slice(0, 10)}.json"`);
+        res.json({
+          exportedAt: new Date().toISOString(),
+          exportedBy: req.user?.email,
+          storage: 'supabase',
+          customers,
+          suppliers,
+          supplierQuotes,
+          expenses,
+          warrantyClaims,
+          securityPolicy,
+          sheetSync,
+        });
+        return;
+      }
+      const s = loadStore();
+      res.setHeader('Content-Disposition', `attachment; filename="gavalter-os-backup-${new Date().toISOString().slice(0, 10)}.json"`);
+      res.json({
+        exportedAt: new Date().toISOString(),
+        exportedBy: req.user?.email,
+        storage: 'local',
+        users: s.users.map(toPublicUser),
+        leads: s.leads,
+        customers: s.customers,
+        suppliers: s.suppliers,
+        supplierQuotes: s.supplierQuotes,
+        products: s.products,
+        orders: s.orders,
+        expenses: s.expenses,
+        warrantyClaims: s.warrantyClaims,
+        approvals: s.approvals,
+        settings: s.settings,
+        securityPolicy: s.securityPolicy,
+        sheetSync: s.sheetSync,
+        auditLog: s.auditLog,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Backup export failed.' });
+    }
+  });
+
   // --- GOOGLE SHEETS API v4 SYNC (Client-Side OAuth Token via Header Only) ---
-  app.get('/api/integrations/sheets/status', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/integrations/sheets/status', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (!isAdminRole(req.user?.role)) {
       res.status(403).json({ error: 'Admin permission is required to view integration settings.' });
       return;
     }
+    if (isSupabaseConfigured()) {
+      try {
+        res.json({ config: await sbGetSheetSyncConfig(), tabs: SHEET_TABS });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Database error' });
+        return;
+      }
+    }
     res.json({ config: loadStore().sheetSync, tabs: SHEET_TABS });
   });
 
-  app.patch('/api/integrations/sheets/config', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.patch('/api/integrations/sheets/config', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const state = loadStore();
     if (req.body?.spreadsheetId !== undefined) {
       const id = txt(req.body.spreadsheetId, 120);
@@ -1050,6 +1357,9 @@ export function registerOsRoutes(app: Express): void {
       details: `Updated Google Sheets config (autoSync=${state.sheetSync.autoSyncEnabled})`,
     });
     saveStore(state);
+    if (isSupabaseConfigured()) {
+      await sbSaveSheetSyncConfig(state.sheetSync).catch(() => undefined);
+    }
     res.json({ config: state.sheetSync });
   });
 
@@ -1264,6 +1574,17 @@ export function registerOsRoutes(app: Express): void {
         details: `Synced 11 tabs to Google Sheets in ${durationMs}ms`,
       });
       saveStore(state);
+      if (isSupabaseConfigured()) {
+        await sbSaveSheetSyncConfig(state.sheetSync).catch(() => undefined);
+        await sbAppendSheetSyncLog({
+          spreadsheetId,
+          status: 'success',
+          syncedBy: req.user!.name,
+          tabCounts,
+          errorMessage: '',
+          durationMs,
+        }).catch(() => undefined);
+      }
       res.json({ ok: true, tabCounts, durationMs, config: state.sheetSync });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google Sheets sync failed.';
@@ -1280,6 +1601,17 @@ export function registerOsRoutes(app: Express): void {
       });
       state.sheetSync.history = state.sheetSync.history.slice(0, 50);
       saveStore(state);
+      if (isSupabaseConfigured()) {
+        await sbSaveSheetSyncConfig(state.sheetSync).catch(() => undefined);
+        await sbAppendSheetSyncLog({
+          spreadsheetId,
+          status: 'error',
+          syncedBy: req.user!.name,
+          tabCounts: {},
+          errorMessage: msg,
+          durationMs: Date.now() - started,
+        }).catch(() => undefined);
+      }
       res.status(502).json({ ok: false, error: msg, config: state.sheetSync });
     }
   });

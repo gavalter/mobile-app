@@ -1,0 +1,80 @@
+name: Build Gavalter AI Android APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      api_base_url:
+        description: 'Production HTTPS backend URL (optional, e.g. https://app.gavalter.store — never include secrets)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check application
+        run: npm run lint
+
+      - name: Build production web bundle
+        env:
+          VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url || vars.VITE_API_BASE_URL || '' }}
+        run: npm run build
+
+      - name: Install Capacitor packages (if not yet in package.json)
+        run: |
+          if ! node -e "require('./package.json').dependencies?.['@capacitor/android'] || process.exit(1)"; then
+            npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          fi
+
+      - name: Generate and sync Android Capacitor project
+        run: |
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Build debug APK with Gradle
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Verify APK output exists
+        run: ls -lh android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload downloadable Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gavalter-ai-android-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30

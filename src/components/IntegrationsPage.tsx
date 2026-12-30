@@ -13,8 +13,10 @@ import {
   Wifi,
   WifiOff,
   Lock,
+  Download,
 } from 'lucide-react';
 import { api, type SecurityPolicy } from '../lib/api';
+import { getApiBaseUrl, setApiBaseUrl } from '../lib/apiConfig';
 import {
   getGoogleAccessToken,
   getGoogleAuthSnapshot,
@@ -87,8 +89,9 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [copiedSecret, setCopiedSecret] = useState(false);
 
-  // Offline queue state
+  // Offline queue & Android backend config state
   const [queue, setQueue] = useState<OfflineMutation[]>([]);
+  const [apiBaseInput, setApiBaseInput] = useState(() => getApiBaseUrl());
 
   const loadSheets = useCallback(async () => {
     if (!isAdmin) return;
@@ -319,6 +322,46 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
     await onQueueChanged();
   };
 
+  const handleSaveApiBase = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    try {
+      const saved = await setApiBaseUrl(apiBaseInput);
+      setApiBaseInput(saved);
+      setNotice(
+        saved
+          ? `Backend API URL saved (${saved}). Used for API calls from this device/APK.`
+          : 'Backend API URL cleared — using same-origin web server.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid backend URL.');
+    }
+  };
+
+  const handleExportBackup = async () => {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const data = await api.exportBackupJson();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `gavalter-os-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setNotice('Downloaded sanitized workspace backup JSON (password hashes and MFA secrets excluded).');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Backup export failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const copySecret = async () => {
     if (!enrollData) return;
     try {
@@ -390,7 +433,9 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
                 <h3 className="font-display text-base font-bold text-[#F3EDE0]">Google Workspace Connection</h3>
                 <p className="text-xs text-[#9AA5B8]">
                   Master database stays authoritative (one-way upsert sync into 11 tabs using stable record IDs).
-                  Access tokens stay strictly in memory and are never saved to browser storage.
+                  Access tokens stay strictly in memory and are never saved to browser storage. Auto-sync runs only
+                  during an active signed-in session; headless background sync is disabled by client-only OAuth policy.
+                  Use Manual Sync Now anytime after connecting Google.
                 </p>
               </div>
               {googleAuth.connected ? (
@@ -808,8 +853,8 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
           <div className="bento-card p-6 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h3 className="font-display text-sm font-bold text-[#F3EDE0]">Install on Android</h3>
-                <p className="text-xs text-[#9AA5B8]">Run Gavalter AI as a standalone home-screen app.</p>
+                <h3 className="font-display text-sm font-bold text-[#F3EDE0]">Install on Android (PWA)</h3>
+                <p className="text-xs text-[#9AA5B8]">Run Gavalter AI as a standalone home-screen app, or build the Capacitor APK via GitHub Actions.</p>
               </div>
               <PWAInstallButton />
             </div>
@@ -819,6 +864,50 @@ export function IntegrationsPage({ user, onRetryQueue, onQueueChanged }: Integra
               <li>Choose &ldquo;Install app&rdquo; or &ldquo;Add to Home screen&rdquo; and confirm.</li>
             </ol>
           </div>
+
+          <div className="bento-card p-6 space-y-4">
+            <div>
+              <h3 className="font-display text-sm font-bold text-[#F3EDE0]">Android APK Backend Endpoint (HTTPS)</h3>
+              <p className="text-xs text-[#9AA5B8]">
+                Leave blank on web (uses same-origin). On the native Android APK, enter your deployed HTTPS server URL.
+                HTTP is blocked except localhost. Never enter API keys here.
+              </p>
+            </div>
+            <form onSubmit={handleSaveApiBase} className="flex flex-col sm:flex-row gap-2.5">
+              <input
+                value={apiBaseInput}
+                onChange={(e) => setApiBaseInput(e.target.value)}
+                placeholder="https://app.gavalter.store"
+                className="flex-1 rounded-xl border border-[#1E283A] bg-[#0A0D12] px-3.5 py-2.5 text-sm font-mono text-[#F3EDE0] placeholder:text-[#5C6980] focus:border-[#2E8BFF] focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="min-h-[42px] rounded-xl border border-[#233046] bg-[#161D2B] px-4 text-xs font-semibold text-[#F3EDE0] hover:border-[#2E8BFF]/60"
+              >
+                Save URL
+              </button>
+            </form>
+          </div>
+
+          {isAdmin && (
+            <div className="bento-card p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+              <div>
+                <h3 className="font-display text-sm font-bold text-[#F3EDE0]">Workspace Backup Export</h3>
+                <p className="text-xs text-[#9AA5B8]">
+                  Download a sanitized JSON snapshot of authorized business records (excludes password hashes and MFA secrets).
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleExportBackup()}
+                className="inline-flex min-h-[40px] shrink-0 items-center gap-2 rounded-xl border border-[#233046] bg-[#161D2B] px-4 text-xs font-semibold text-[#F3EDE0] hover:border-[#2E8BFF]/60 disabled:opacity-40"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Export Backup JSON</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 

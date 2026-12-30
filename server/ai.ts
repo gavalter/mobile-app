@@ -26,7 +26,19 @@ const MAX_MESSAGE_CHARS = 1500;
 const MAX_HISTORY_TURNS = 6;
 const MAX_HISTORY_TURN_CHARS = 600;
 const VALID_MODES: AiResponseMode[] = ['general', 'data_read', 'summary', 'action_blocked'];
-const VALID_PAGES: AppPage[] = ['overview', 'leads', 'products', 'outreach', 'orders', 'analytics', 'roles'];
+const VALID_PAGES: AppPage[] = [
+  'overview',
+  'intelligence',
+  'approvals',
+  'leads',
+  'operations',
+  'products',
+  'outreach',
+  'orders',
+  'analytics',
+  'integrations',
+  'roles',
+];
 
 let cachedClient: GoogleGenAI | null = null;
 let cachedApiKey = '';
@@ -125,19 +137,27 @@ function getLocalAuthorizedSnapshot(user: AuthUser): AuthorizedWorkspaceSnapshot
 
   const sourcesUsed = [
     `leads (${state.leads.length} records, local workspace)`,
+    `customers (${state.customers.length} records, local workspace)`,
     `products (${state.products.length} records, local workspace)`,
+    `suppliers (${state.suppliers.length} records, local workspace)`,
+    `supplier_quotes (${state.supplierQuotes.length} records, local workspace)`,
     `orders (${state.ordersCount} confirmed, local workspace)`,
+    `warranty_claims (${state.warrantyClaims.length} records, local workspace)`,
   ];
 
-  const recentAudit =
-    user.role === 'admin'
-      ? state.auditLog.slice(0, 15).map((a) => ({
-          action: a.action,
-          entityType: a.entityType,
-          details: a.details.slice(0, 160),
-          createdAt: a.createdAt,
-        }))
-      : undefined;
+  const isPrivileged = user.role === 'admin' || user.role === 'super_admin';
+  if (isPrivileged) {
+    sourcesUsed.push(`expenses (${state.expenses.length} records, UGX ${state.expenses.reduce((s, e) => s + e.amountUgx, 0).toLocaleString()})`);
+  }
+
+  const recentAudit = isPrivileged
+    ? state.auditLog.slice(0, 15).map((a) => ({
+        action: a.action,
+        entityType: a.entityType,
+        details: a.details.slice(0, 160),
+        createdAt: a.createdAt,
+      }))
+    : undefined;
 
   if (recentAudit) {
     sourcesUsed.push(`audit_log (${recentAudit.length} records, local workspace)`);

@@ -5,8 +5,109 @@ import type { StoredUser } from './store.ts';
 import { isSupabaseConfigured, sbVerifyToken } from './supabase.ts';
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32);
-const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+const EPHEMERAL_MFA_KEY = crypto.randomBytes(32);
+const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days default
 const MFA_PENDING_TTL_MS = 1000 * 60 * 5; // 5 minutes
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
+
+export function isSessionSecretConfigured(): boolean {
+  const s = process.env.SESSION_SECRET?.trim() || '';
+  return s.length >= 16;
+}
+
+export function isMfaEncryptionConfigured(): boolean {
+  const s = process.env.MFA_ENCRYPTION_KEY?.trim() || '';
+  return s.length >= 16;
+}
+
+function getMfaEncryptionKey(): Buffer {
+  const envKey = process.env.MFA_ENCRYPTION_KEY?.trim();
+  if (envKey && envKey.length >= 16) {
+    return crypto.createHash('sha256').update(envKey).digest();
+  }
+  const fallbackSession = process.env.SESSION_SECRET?.trim();
+  if (fallbackSession && fallbackSession.length >= 16) {
+    return crypto.createHash('sha256').update(`mfa:${fallbackSession}`).digest();
+  }
+  return EPHEMERAL_MFA_KEY;
+}
+
+/**
+ * Encrypts a TOTP secret using AES-256-GCM before storing at rest.
+ */
+export function encryptMfaSecret(plaintext: string): string {
+  if (!plaintext) return '';
+  if (plaintext.startsWith('enc:v1:')) return plaintext;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getMfaEncryptionKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+/**
+ * Decrypts an AES-256-GCM encrypted TOTP secret; also accepts legacy plaintext secrets safely.
+ */
+export function decryptMfaSecret(stored: string | undefined): string {
+  if (!stored) return '';
+  if (!stored.startsWith('enc:v1:')) return stored;
+  try {
+    const rest = stored.slice('enc:v1:'.length);
+    const [ivB64, tagB64, dataB64] = rest.split('.');
+    if (!ivB64 || !tagB64 || !dataB64) return '';
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      getMfaEncryptionKey(),
+      Buffer.from(ivB64, 'base64url')
+    );
+    decipher.setAuthTag(Buffer.from(tagB64, 'base64url'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(dataB64, 'base64url')),
+      decipher.final(),
+    ]);
+    return decrypted.toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+// Per-email/IP failed login lockout tracker
+const failedLogins = new Map<string, { failures: number; lockedUntil: number }>();
+
+export function checkLoginLockout(key: string): { locked: boolean; retryAfterSec?: number } {
+  const entry = failedLogins.get(key);
+  if (!entry) return { locked: false };
+  const now = Date.now();
+  if (entry.lockedUntil > now) {
+    return { locked: true, retryAfterSec: Math.ceil((entry.lockedUntil - now) / 1000) };
+  }
+  if (entry.lockedUntil > 0 && entry.lockedUntil <= now) {
+    failedLogins.delete(key);
+  }
+  return { locked: false };
+}
+
+export function recordFailedLogin(key: string): { locked: boolean; remaining: number } {
+  const now = Date.now();
+  const entry = failedLogins.get(key) || { failures: 0, lockedUntil: 0 };
+  if (entry.lockedUntil > 0 && entry.lockedUntil <= now) {
+    entry.failures = 0;
+    entry.lockedUntil = 0;
+  }
+  entry.failures += 1;
+  if (entry.failures >= LOGIN_MAX_FAILURES) {
+    entry.lockedUntil = now + LOGIN_LOCKOUT_MS;
+    failedLogins.set(key, entry);
+    return { locked: true, remaining: 0 };
+  }
+  failedLogins.set(key, entry);
+  return { locked: false, remaining: LOGIN_MAX_FAILURES - entry.failures };
+}
+
+export function clearFailedLogins(key: string): void {
+  failedLogins.delete(key);
+}
 
 export function isAdminRole(role?: UserRole): boolean {
   return role === 'admin' || role === 'super_admin';
@@ -177,13 +278,17 @@ interface TokenPayload {
   kind?: 'session' | 'mfa_pending';
 }
 
-export function signToken(user: AuthUser): string {
+export function signToken(user: AuthUser, ttlMinutes?: number): string {
+  const ttlMs =
+    typeof ttlMinutes === 'number' && Number.isFinite(ttlMinutes) && ttlMinutes >= 15
+      ? Math.min(ttlMinutes, 60 * 24 * 30) * 60_000
+      : TOKEN_TTL_MS;
   const payload: TokenPayload = {
     sub: user.id,
     email: user.email,
     name: user.name,
     role: user.role,
-    exp: Date.now() + TOKEN_TTL_MS,
+    exp: Date.now() + ttlMs,
     kind: 'session',
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');

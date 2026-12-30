@@ -13,7 +13,12 @@ import {
   saveStore,
 } from './server/store.ts';
 import {
+  checkLoginLockout,
+  clearFailedLogins,
   hashPassword,
+  isMfaEncryptionConfigured,
+  isSessionSecretConfigured,
+  recordFailedLogin,
   requireAdmin,
   requireAuth,
   signMfaPendingToken,
@@ -356,11 +361,46 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '2mb' }));
 
+  // CORS allowlist for Android Capacitor WebView & optional custom domains
+  const allowedOrigins = new Set<string>([
+    'capacitor://localhost',
+    'ionic://localhost',
+    'https://localhost',
+    'http://localhost',
+    ...(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  ]);
+  app.use((req: Request, res: Response, next) => {
+    const origin = req.headers.origin;
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Google-Access-Token');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       status: 'ok',
       service: 'gavalter-ai',
+      version: '2.0.0',
       storage: isSupabaseConfigured() ? 'supabase' : 'local',
+      supabaseConfigured: isSupabaseConfigured(),
+      geminiConfigured: isGeminiConfigured(),
+      sessionSecretConfigured: isSessionSecretConfigured(),
+      mfaEncryptionConfigured: isMfaEncryptionConfigured(),
+      uptimeSec: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
     });
   });
 
@@ -480,13 +520,25 @@ async function startServer() {
       return;
     }
 
+    const lockoutKey = `${req.ip || 'ip'}:${email}`;
+    const lock = checkLoginLockout(lockoutKey);
+    if (lock.locked) {
+      res.setHeader('Retry-After', String(lock.retryAfterSec || 60));
+      res.status(429).json({
+        error: `Account temporarily locked after repeated failed attempts. Retry in ${Math.ceil((lock.retryAfterSec || 60) / 60)} minute(s).`,
+      });
+      return;
+    }
+
     if (isSupabaseConfigured()) {
       try {
         const result = await sbLogin(email, password);
         if (!result) {
+          recordFailedLogin(lockoutKey);
           res.status(401).json({ error: 'Incorrect email or password.' });
           return;
         }
+        clearFailedLogins(lockoutKey);
         res.json(result);
         return;
       } catch {
@@ -496,9 +548,11 @@ async function startServer() {
     }
 
     const state = loadStore();
+    const ttlMinutes = state.securityPolicy?.sessionTimeoutMinutes || 60 * 24 * 7;
     const envPasscode = getEnvAdminPasscode();
     if (envPasscode.length > 0 && timingSafeEqualString(email, getEnvAdminEmail())) {
       if (timingSafeEqualString(password, envPasscode)) {
+        clearFailedLogins(lockoutKey);
         const publicUser = {
           id: 'env-admin',
           name: 'Workspace Owner',
@@ -506,7 +560,7 @@ async function startServer() {
           role: 'super_admin' as const,
           createdAt: new Date().toISOString(),
         };
-        const token = signToken(publicUser);
+        const token = signToken(publicUser, ttlMinutes);
         appendAudit(state, {
           actorId: publicUser.id,
           actorName: publicUser.name,
@@ -524,10 +578,16 @@ async function startServer() {
 
     const found = state.users.find((u) => normalizeEmail(u.email) === email);
     if (!found || !verifyPassword(password, found.passwordHash, found.passwordSalt)) {
-      res.status(401).json({ error: 'Incorrect email or password.' });
+      const outcome = recordFailedLogin(lockoutKey);
+      res.status(outcome.locked ? 429 : 401).json({
+        error: outcome.locked
+          ? 'Too many failed login attempts. Account locked for 15 minutes.'
+          : 'Incorrect email or password.',
+      });
       return;
     }
 
+    clearFailedLogins(lockoutKey);
     const publicUser = toPublicUser(found);
     if (found.mfaEnabled && found.mfaSecret) {
       const mfaToken = signMfaPendingToken(publicUser);
@@ -535,7 +595,7 @@ async function startServer() {
       return;
     }
 
-    const token = signToken(publicUser);
+    const token = signToken(publicUser, ttlMinutes);
     appendAudit(state, {
       actorId: publicUser.id,
       actorName: publicUser.name,
@@ -1191,6 +1251,8 @@ async function startServer() {
     if (patch.supplierName !== undefined) product.supplierName = patch.supplierName;
     if (patch.notes !== undefined) product.notes = patch.notes;
     if (patch.supplierVerification !== undefined) product.supplierVerification = patch.supplierVerification;
+    if (req.body?.stockQty !== undefined) product.stockQty = sanitizeNumber(req.body.stockQty);
+    if (req.body?.lowStockThreshold !== undefined) product.lowStockThreshold = sanitizeNumber(req.body.lowStockThreshold);
     product.updatedAt = new Date().toISOString();
     appendActivity(state, {
       actorName: req.user?.name || 'User',

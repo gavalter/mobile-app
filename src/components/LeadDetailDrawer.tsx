@@ -47,7 +47,7 @@ export function LeadDetailDrawer({
   onChanged,
   onApprovalQueued,
 }: LeadDetailDrawerProps) {
-  const isAdmin = !user || user.role === 'admin';
+  const isAdmin = !user || user.role === 'admin' || user.role === 'super_admin';
   const [logType, setLogType] = useState<LogType>('call');
   const [summary, setSummary] = useState('');
   const [dueDate, setDueDate] = useState('');

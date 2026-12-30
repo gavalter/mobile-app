@@ -82,7 +82,8 @@ export function RolesPage({ user }: { user: AuthUser }) {
   };
 
   const handleRoleToggle = async (member: TeamMember) => {
-    const nextRole: UserRole = member.role === 'admin' ? 'sales' : 'admin';
+    const nextRole: UserRole =
+      member.role === 'admin' || member.role === 'super_admin' ? 'sales' : 'admin';
     setError(null);
     setNotice(null);
     try {

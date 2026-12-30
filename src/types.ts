@@ -75,6 +75,8 @@ export interface Product {
   deliveryCostUgx: number;
   supplierName: string;
   supplierVerification: SupplierVerificationStatus;
+  stockQty?: number;
+  lowStockThreshold?: number;
   notes: string;
   updatedAt: string;
 }
